@@ -25,27 +25,27 @@ def _settings(*, max_live_notional_usd: float = 200.0) -> Settings:
     )
 
 
-def _api_order(
+def _v2_response(
     *,
     client_order_id: str,
-    ticker: str = "KXMATCH-TEST",
-    side: str = "yes",
-    status: str = "resting",
     order_id: str = "order-1",
+    fill_count: int = 0,
+    remaining_count: int = 10,
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        client_order_id=client_order_id,
-        ticker=ticker,
-        side=side,
-        status=status,
         order_id=order_id,
+        fill_count=fill_count,
+        remaining_count=remaining_count,
+        client_order_id=client_order_id,
     )
 
 
-def _mock_client(*, create_side_effect=None) -> SimpleNamespace:
+def _mock_client(*, create_v2_side_effect=None) -> SimpleNamespace:
     orders = SimpleNamespace(
-        create=AsyncMock(side_effect=create_side_effect),
+        create=AsyncMock(),
+        create_v2=AsyncMock(side_effect=create_v2_side_effect),
         cancel=AsyncMock(),
+        cancel_v2=AsyncMock(),
         list=AsyncMock(),
     )
     return SimpleNamespace(orders=orders)
@@ -63,10 +63,14 @@ async def test_rejects_single_order_above_notional_cap() -> None:
 async def test_rejects_cumulative_notional_above_cap() -> None:
     client = _mock_client()
 
-    async def _create(**kwargs: object) -> SimpleNamespace:
-        return _api_order(client_order_id=str(kwargs["client_order_id"]))
+    async def _create_v2(*, request: object, **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        return _v2_response(
+            client_order_id=str(getattr(request, "client_order_id")),
+            remaining_count=int(getattr(request, "count")),
+        )
 
-    client.orders.create.side_effect = _create
+    client.orders.create_v2.side_effect = _create_v2
     broker = LiveBroker(_settings(max_live_notional_usd=200.0), client=client)
 
     first = await broker.place_limit("KXMATCH-TEST", side="yes", price_cents=50, qty=300)
@@ -81,10 +85,14 @@ async def test_rejects_cumulative_notional_above_cap() -> None:
 async def test_allows_order_within_notional_cap() -> None:
     client = _mock_client()
 
-    async def _create(**kwargs: object) -> SimpleNamespace:
-        return _api_order(client_order_id=str(kwargs["client_order_id"]))
+    async def _create_v2(*, request: object, **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        return _v2_response(
+            client_order_id=str(getattr(request, "client_order_id")),
+            remaining_count=int(getattr(request, "count")),
+        )
 
-    client.orders.create.side_effect = _create
+    client.orders.create_v2.side_effect = _create_v2
     broker = LiveBroker(_settings(max_live_notional_usd=200.0), client=client)
 
     order = await broker.place_limit("KXMATCH-TEST", side="yes", price_cents=40, qty=10)
@@ -100,11 +108,15 @@ async def test_uses_uuid_client_order_id() -> None:
     captured: dict[str, object] = {}
     client = _mock_client()
 
-    async def _create(**kwargs: object) -> SimpleNamespace:
-        captured.update(kwargs)
-        return _api_order(client_order_id=str(kwargs["client_order_id"]))
+    async def _create_v2(*, request: object, **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        captured["client_order_id"] = getattr(request, "client_order_id")
+        return _v2_response(
+            client_order_id=str(getattr(request, "client_order_id")),
+            remaining_count=int(getattr(request, "count")),
+        )
 
-    client.orders.create.side_effect = _create
+    client.orders.create_v2.side_effect = _create_v2
     broker = LiveBroker(_settings(), client=client)
 
     order = await broker.place_limit("KXMATCH-TEST", side="yes", price_cents=45, qty=1)
@@ -118,14 +130,18 @@ async def test_retries_on_rate_limit_with_backoff() -> None:
     calls = 0
     client = _mock_client()
 
-    async def _create(**kwargs: object) -> SimpleNamespace:
+    async def _create_v2(*, request: object, **kwargs: object) -> SimpleNamespace:
+        del kwargs
         nonlocal calls
         calls += 1
         if calls < 3:
             raise KalshiRateLimitError("rate limited", status_code=429, retry_after=0.01)
-        return _api_order(client_order_id=str(kwargs["client_order_id"]))
+        return _v2_response(
+            client_order_id=str(getattr(request, "client_order_id")),
+            remaining_count=int(getattr(request, "count")),
+        )
 
-    client.orders.create.side_effect = _create
+    client.orders.create_v2.side_effect = _create_v2
     broker = LiveBroker(
         _settings(),
         client=client,
@@ -143,10 +159,14 @@ async def test_retries_on_rate_limit_with_backoff() -> None:
 async def test_cancel_releases_reserved_notional() -> None:
     client = _mock_client()
 
-    async def _create(**kwargs: object) -> SimpleNamespace:
-        return _api_order(client_order_id=str(kwargs["client_order_id"]))
+    async def _create_v2(*, request: object, **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        return _v2_response(
+            client_order_id=str(getattr(request, "client_order_id")),
+            remaining_count=int(getattr(request, "count")),
+        )
 
-    client.orders.create.side_effect = _create
+    client.orders.create_v2.side_effect = _create_v2
     broker = LiveBroker(_settings(max_live_notional_usd=200.0), client=client)
 
     order = await broker.place_limit("KXMATCH-TEST", side="yes", price_cents=50, qty=10)
@@ -156,4 +176,4 @@ async def test_cancel_releases_reserved_notional() -> None:
 
     assert order.status == "cancelled"
     assert broker.deployed_notional_usd == pytest.approx(0.0)
-    client.orders.cancel.assert_awaited_once_with("order-1")
+    client.orders.cancel_v2.assert_awaited_once_with("order-1")

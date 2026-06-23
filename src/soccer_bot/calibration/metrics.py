@@ -6,6 +6,29 @@ from typing import Any
 import aiosqlite
 
 _LOG_EPSILON = 1e-15
+_MATCH_SUFFIXES = frozenset({"H", "D", "A"})
+
+
+def binary_contract_outcome(ticker: str, resolution_outcome: str) -> str:
+    """Map a resolution outcome to whether the YES contract on ``ticker`` won."""
+    normalized = resolution_outcome.strip().lower()
+    if normalized in {"yes", "no"}:
+        return normalized
+
+    suffix = ticker.rsplit("-", 1)[-1].upper()
+    winning = resolution_outcome.strip().upper()
+    if suffix in _MATCH_SUFFIXES:
+        return "yes" if suffix == winning else "no"
+    raise ValueError(f"unsupported resolution outcome for {ticker!r}: {resolution_outcome!r}")
+
+
+def calibration_pairs_from_resolved(
+    rows: list[tuple[str, float, str]],
+) -> list[tuple[float, str]]:
+    return [
+        (p_fair, binary_contract_outcome(ticker, outcome))
+        for ticker, p_fair, outcome in rows
+    ]
 
 
 def _validate_pairs(predictions: list[float], outcomes: list[int]) -> None:
@@ -93,6 +116,7 @@ def reliability_bins(
 
 
 def compute_calibration(rows: list[tuple[float, str]]) -> dict[str, Any]:
+    """Calibrate ``p_fair`` against binary yes/no contract outcomes."""
     if not rows:
         return {
             "brier_score": None,

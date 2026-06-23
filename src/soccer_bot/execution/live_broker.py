@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from kalshi import AsyncKalshiClient
-from kalshi.errors import KalshiConflictError, KalshiRateLimitError
+from kalshi.errors import KalshiConflictError, KalshiError, KalshiRateLimitError
 from kalshi.models import Order
+from kalshi.models.orders import CreateOrderV2Request
 
 from soccer_bot.config import Settings
 
@@ -43,6 +45,16 @@ def _map_order_status(kalshi_status: str) -> str:
     return normalized
 
 
+def _map_v2_status(*, fill_count: Any, remaining_count: Any) -> str:
+    filled = int(fill_count)
+    remaining = int(remaining_count)
+    if filled > 0 and remaining == 0:
+        return "filled"
+    if filled == 0 and remaining == 0:
+        return "cancelled"
+    return "open"
+
+
 def _price_kwargs(side: str, price_cents: int) -> dict[str, float]:
     price = price_cents / 100.0
     if side == "yes":
@@ -65,6 +77,32 @@ def _live_order_from_api(
         qty=qty,
         status=_map_order_status(api_order.status),
         order_id=api_order.order_id,
+        basket_id=basket_id,
+    )
+
+
+def _live_order_from_v2(
+    response: Any,
+    *,
+    ticker: str,
+    side: str,
+    price_cents: int,
+    qty: int,
+    basket_id: str | None,
+    client_order_id: str,
+) -> LiveOrder:
+    status = _map_v2_status(
+        fill_count=response.fill_count,
+        remaining_count=response.remaining_count,
+    )
+    return LiveOrder(
+        client_order_id=client_order_id,
+        ticker=ticker,
+        side=side,
+        price_cents=price_cents,
+        qty=qty,
+        status=status,
+        order_id=response.order_id,
         basket_id=basket_id,
     )
 
@@ -119,28 +157,27 @@ class LiveBroker:
         qty: int,
         *,
         basket_id: str | None = None,
+        client_order_id: str | None = None,
     ) -> LiveOrder:
         normalized_side = side.strip().lower()
         self._validate_order_inputs(normalized_side, price_cents, qty)
         self._check_notional_cap(price_cents, qty)
 
-        client_order_id = str(uuid.uuid4())
-        api_order = await self._create_order_with_backoff(
+        order_client_id = client_order_id or str(uuid.uuid4())
+        live_order = await self._create_order_with_backoff(
             ticker=ticker,
             side=normalized_side,
-            action="buy",
-            count=qty,
-            client_order_id=client_order_id,
-            post_only=True,
-            **_price_kwargs(normalized_side, price_cents),
-        )
-        live_order = _live_order_from_api(
-            api_order,
             price_cents=price_cents,
             qty=qty,
+            client_order_id=order_client_id,
+            post_only=True,
+            time_in_force="good_till_canceled",
             basket_id=basket_id,
         )
-        self._reserve_notional(live_order)
+        if live_order.status == "open":
+            self._reserve_notional(live_order)
+        elif live_order.status == "filled":
+            self._reserve_notional(live_order)
         return live_order
 
     async def place_taker(
@@ -151,31 +188,28 @@ class LiveBroker:
         *,
         max_price_cents: int,
         basket_id: str | None = None,
+        client_order_id: str | None = None,
     ) -> LiveOrder:
         normalized_side = side.strip().lower()
         self._validate_order_inputs(normalized_side, max_price_cents, qty)
         self._check_notional_cap(max_price_cents, qty)
 
-        client_order_id = str(uuid.uuid4())
-        api_order = await self._create_order_with_backoff(
+        order_client_id = client_order_id or str(uuid.uuid4())
+        live_order = await self._create_order_with_backoff(
             ticker=ticker,
             side=normalized_side,
-            action="buy",
-            count=qty,
-            client_order_id=client_order_id,
-            time_in_force="immediate_or_cancel",
-            **_price_kwargs(normalized_side, max_price_cents),
-        )
-        live_order = _live_order_from_api(
-            api_order,
             price_cents=max_price_cents,
             qty=qty,
+            client_order_id=order_client_id,
+            post_only=False,
+            time_in_force="immediate_or_cancel",
             basket_id=basket_id,
         )
         if live_order.status == "cancelled":
             live_order.status = "rejected"
             return live_order
-        self._reserve_notional(live_order)
+        if live_order.status in {"open", "filled"}:
+            self._reserve_notional(live_order)
         return live_order
 
     async def cancel_order(self, order: LiveOrder) -> None:
@@ -184,7 +218,10 @@ class LiveBroker:
         if self._client is None:
             raise RuntimeError("Kalshi client is not initialized.")
 
-        await self._client.orders.cancel(order.order_id)
+        try:
+            await self._client.orders.cancel_v2(order.order_id)
+        except KalshiError:
+            await self._client.orders.cancel(order.order_id)
         order.status = "cancelled"
         self._release_notional(order.client_order_id)
 
@@ -213,17 +250,34 @@ class LiveBroker:
         released = self._open_order_notionals.pop(client_order_id, 0.0)
         self._deployed_notional_usd = max(0.0, self._deployed_notional_usd - released)
 
-    async def _create_order_with_backoff(self, **kwargs: Any) -> Order:
+    async def _create_order_with_backoff(
+        self,
+        *,
+        ticker: str,
+        side: str,
+        price_cents: int,
+        qty: int,
+        client_order_id: str,
+        post_only: bool,
+        time_in_force: str,
+        basket_id: str | None,
+    ) -> LiveOrder:
         if self._client is None:
             raise RuntimeError("Kalshi client is not initialized.")
 
-        client_order_id = kwargs.get("client_order_id")
-        ticker = kwargs.get("ticker")
         last_error: KalshiRateLimitError | None = None
-
         for attempt in range(self._max_retries + 1):
             try:
-                return await self._client.orders.create(**kwargs)
+                return await self._create_order_v2(
+                    ticker=ticker,
+                    side=side,
+                    price_cents=price_cents,
+                    qty=qty,
+                    client_order_id=client_order_id,
+                    post_only=post_only,
+                    time_in_force=time_in_force,
+                    basket_id=basket_id,
+                )
             except KalshiRateLimitError as exc:
                 last_error = exc
                 if attempt >= self._max_retries:
@@ -236,13 +290,53 @@ class LiveBroker:
                     )
                 await asyncio.sleep(delay)
             except KalshiConflictError:
-                if not isinstance(client_order_id, str) or not isinstance(ticker, str):
-                    raise
-                return await self._get_order_by_client_id(ticker, client_order_id)
+                api_order = await self._get_order_by_client_id(ticker, client_order_id)
+                return _live_order_from_api(
+                    api_order,
+                    price_cents=price_cents,
+                    qty=qty,
+                    basket_id=basket_id,
+                )
 
         if last_error is not None:
             raise last_error
         raise RuntimeError("order create failed without an error")
+
+    async def _create_order_v2(
+        self,
+        *,
+        ticker: str,
+        side: str,
+        price_cents: int,
+        qty: int,
+        client_order_id: str,
+        post_only: bool,
+        time_in_force: str,
+        basket_id: str | None,
+    ) -> LiveOrder:
+        if self._client is None:
+            raise RuntimeError("Kalshi client is not initialized.")
+
+        request = CreateOrderV2Request(
+            ticker=ticker,
+            client_order_id=client_order_id,
+            side="bid",
+            count=qty,
+            price=Decimal(price_cents) / Decimal(100),
+            time_in_force=time_in_force,
+            self_trade_prevention_type="taker_at_cross",
+            post_only=post_only if post_only else None,
+        )
+        response = await self._client.orders.create_v2(request=request)
+        return _live_order_from_v2(
+            response,
+            ticker=ticker,
+            side=side,
+            price_cents=price_cents,
+            qty=qty,
+            basket_id=basket_id,
+            client_order_id=client_order_id,
+        )
 
     async def _get_order_by_client_id(self, ticker: str, client_order_id: str) -> Order:
         if self._client is None:

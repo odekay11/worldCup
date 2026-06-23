@@ -56,8 +56,9 @@ class SettlementState:
 
 @dataclass(frozen=True)
 class ProbabilityConfig:
-    statsbomb_path: Path = Path("tests/fixtures/statsbomb_sample.json")
+    statsbomb_path: Path = Path("data/statsbomb_priors.json")
     fixture_map_path: Path = DEFAULT_FIXTURE_MAP_PATH
+    scan_interval_sec: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -204,13 +205,14 @@ def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
     probability_config = ProbabilityConfig(
         statsbomb_path=Path(
             _str_config(probability_yaml, "statsbomb_path")
-            or "tests/fixtures/statsbomb_sample.json"
+            or "data/statsbomb_priors.json"
         ),
         fixture_map_path=Path(
             _str_config(probability_yaml, "fixture_map_path")
             or _str_config(settlement_yaml, "fixture_map_path")
             or str(DEFAULT_FIXTURE_MAP_PATH)
         ),
+        scan_interval_sec=_float_config(probability_yaml, "scan_interval_sec", 5.0),
     )
     default_order_mode = _str_config(execution, "default_order_mode") or "maker"
     partial_basket_timeout_sec = _float_config(paper, "partial_basket_timeout_sec", 30.0)
@@ -241,6 +243,70 @@ def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
         taker_slippage_cap_cents=taker_slippage_cap_cents,
         settlement=settlement_config,
     )
+
+
+def resolve_risk_config(yaml_config: dict[str, Any]) -> Any:
+    from soccer_bot.risk.manager import RiskConfig
+
+    risk = yaml_config.get("risk")
+    return RiskConfig(
+        starting_capital_usd=_float_config(risk, "starting_capital_usd", 2000.0),
+        max_single_market_usd=_float_config(risk, "max_single_market_usd", 100.0),
+        max_portfolio_deployed_usd=_float_config(risk, "max_portfolio_deployed_usd", 1600.0),
+        max_cluster_usd=_float_config(risk, "max_cluster_usd", 300.0),
+        max_long_dated_pct=_float_config(risk, "max_long_dated_pct", 0.40),
+        long_dated_days=_int_config(risk, "long_dated_days", 7),
+        daily_loss_halt_usd=_float_config(risk, "daily_loss_halt_usd", 100.0),
+        drawdown_halt_pct=_float_config(risk, "drawdown_halt_pct", 0.15),
+        kelly_fraction=_float_config(risk, "kelly_fraction", 0.25),
+    )
+
+
+async def _maybe_flatten_on_kill_switch(
+    kill_switch: Any | None,
+    broker: Any | None,
+    *,
+    state: dict[str, bool],
+    alert_service: Any | None = None,
+) -> None:
+    if kill_switch is None or broker is None or state.get("flattened"):
+        return
+    if not kill_switch.is_triggered:
+        return
+
+    state["flattened"] = True
+    from soccer_bot.risk.kill_switch import OpenPosition
+
+    positions: list[OpenPosition] = []
+    orders_by_ticker = getattr(broker, "_orders_by_ticker", {})
+    position_map = getattr(broker, "_positions", {})
+    for ticker, position in position_map.items():
+        qty = getattr(position, "qty", 0)
+        if qty == 0:
+            continue
+        side = "yes" if qty > 0 else "no"
+        entry_prices = _entry_prices_for_broker(broker)
+        entry_price = entry_prices.get(str(ticker), 50)
+        positions.append(
+            OpenPosition(
+                ticker=str(ticker),
+                side=side,
+                qty=abs(int(qty)),
+                entry_price_cents=entry_price,
+            )
+        )
+
+    if not positions:
+        return
+
+    def _on_alert(message: str) -> None:
+        if alert_service is not None:
+            asyncio.create_task(
+                alert_service.risk_limit_breach("kill_switch_flatten", message=message)
+            )
+
+    result = await kill_switch.flatten(positions, broker, on_alert=_on_alert)
+    logger.warning("kill_switch_flatten action=%s unwound=%s held=%s", result.action, result.legs_unwound, result.legs_held)
 
 
 async def discover_tier1_tickers(
@@ -338,7 +404,32 @@ async def run(
     store = OrderBookStore()
     ws_client = ws_client_factory(settings_obj, store)
 
-    execution = _wire_execution_engine(settings_obj, main_config, store)
+    from soccer_bot.risk.calendar import CapitalCalendar
+    from soccer_bot.risk.manager import RiskManager
+
+    capital_calendar = CapitalCalendar()
+    risk_manager = RiskManager(
+        resolve_risk_config(yaml_config),
+        calendar=capital_calendar,
+        kill_switch=kill_switch,
+        now=now_provider,
+    )
+
+    live_broker: Any | None = None
+    if settings_obj.trading_mode == "live":
+        from soccer_bot.execution.live_broker import LiveBroker
+
+        live_broker = LiveBroker(settings_obj)
+        await live_broker.__aenter__()
+
+    execution = _wire_execution_engine(
+        settings_obj,
+        main_config,
+        store,
+        conn=conn,
+        live_broker=live_broker,
+    )
+    kill_switch_state = {"flattened": False}
 
     monitor_tickers: list[str]
     if hibernate_active:
@@ -381,6 +472,7 @@ async def run(
             alert_service=alert_service,
             kill_switch=kill_switch,
             kill_switch_path=trigger_path,
+            kill_switch_state=kill_switch_state,
             on_kill_switch_triggered=(
                 (lambda reason: alert_service.kill_switch_triggered(reason, source="trigger_file"))
                 if alert_service is not None
@@ -433,6 +525,7 @@ async def run(
                 graph_holder=graph_holder,
                 config=main_config,
                 execution=execution,
+                kill_switch=kill_switch,
             )
         )
 
@@ -447,6 +540,8 @@ async def run(
                 config=main_config,
                 execution=execution,
                 yaml_config=yaml_config,
+                risk_manager=risk_manager,
+                kill_switch=kill_switch,
             )
         )
         logger.info(
@@ -462,7 +557,7 @@ async def run(
         and settings_obj.api_football_key
         and execution.broker is not None
     ):
-        settlement_state = await _init_settlement_state(conn)
+        settlement_state = await _init_settlement_state(conn, calendar=capital_calendar)
         settlement_task = asyncio.create_task(
             _settlement_loop(
                 stop_event=stop_event,
@@ -506,6 +601,8 @@ async def run(
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await ws_client.close()
+        if live_broker is not None:
+            await live_broker.__aexit__(None, None, None)
         await conn.close()
     return 0
 
@@ -567,8 +664,10 @@ async def _recv_loop(
     alert_service: Any | None = None,
     kill_switch: Any | None = None,
     kill_switch_path: Path | None = None,
+    kill_switch_state: dict[str, bool] | None = None,
     on_kill_switch_triggered: Callable[[str], Awaitable[Any] | Any] | None = None,
 ) -> None:
+    flatten_state = kill_switch_state if kill_switch_state is not None else {}
     while not stop_event.is_set():
         if kill_switch is not None and kill_switch_path is not None:
             trigger_reason = apply_kill_switch_trigger_file(kill_switch, kill_switch_path)
@@ -576,6 +675,12 @@ async def _recv_loop(
                 maybe_awaitable = on_kill_switch_triggered(trigger_reason)
                 if inspect.isawaitable(maybe_awaitable):
                     await maybe_awaitable
+            await _maybe_flatten_on_kill_switch(
+                kill_switch,
+                broker,
+                state=flatten_state,
+                alert_service=alert_service,
+            )
 
         try:
             await ws_client.recv_one(timeout=10.0)
@@ -673,6 +778,9 @@ def _wire_execution_engine(
     settings: Settings,
     config: MainConfig,
     store: OrderBookStore,
+    *,
+    conn: Any | None = None,
+    live_broker: Any | None = None,
 ) -> ExecutionComponents:
     try:
         from soccer_bot.execution.basket import BasketExecutor
@@ -691,7 +799,13 @@ def _wire_execution_engine(
         broker = _construct_from_signature(PaperBroker, candidates)
         engine = _construct_from_signature(
             ExecutionEngine,
-            {**candidates, "broker": broker, "paper_broker": broker},
+            {
+                **candidates,
+                "broker": broker,
+                "paper_broker": broker,
+                "conn": conn,
+                "live_broker": live_broker,
+            },
         )
         basket_executor = BasketExecutor(
             engine,
@@ -768,23 +882,19 @@ async def _probability_scan_loop(
     config: MainConfig,
     execution: ExecutionComponents,
     yaml_config: dict[str, Any] | None = None,
+    risk_manager: Any | None = None,
+    kill_switch: Any | None = None,
 ) -> None:
-    from soccer_bot.risk.manager import RiskConfig
     from soccer_bot.strategies.probability.orchestrator import (
         ProbabilityRuntimeConfig,
         probability_scan_loop,
     )
 
-    risk_yaml = (yaml_config or {}).get("risk")
-    risk_config = RiskConfig(
-        starting_capital_usd=_float_config(risk_yaml, "starting_capital_usd", 2000.0),
-        max_single_market_usd=_float_config(risk_yaml, "max_single_market_usd", 100.0),
-        kelly_fraction=_float_config(risk_yaml, "kelly_fraction", 0.25),
-    )
+    risk_config = resolve_risk_config(yaml_config or {})
     runtime = ProbabilityRuntimeConfig(
         statsbomb_path=config.probability.statsbomb_path,
         fixture_map_path=config.probability.fixture_map_path,
-        scan_interval_sec=config.top_of_book_log_sec,
+        scan_interval_sec=config.probability.scan_interval_sec,
         risk=risk_config,
     )
     await probability_scan_loop(
@@ -795,6 +905,8 @@ async def _probability_scan_loop(
         config=runtime,
         execution_engine=execution.engine,
         broker=execution.broker,
+        risk_manager=risk_manager,
+        kill_switch=kill_switch,
     )
 
 
@@ -807,6 +919,7 @@ async def _arbitrage_scan_loop(
     graph_holder: MarketGraphHolder,
     config: MainConfig,
     execution: ExecutionComponents,
+    kill_switch: Any | None = None,
 ) -> None:
     from soccer_bot.strategies.arbitrage.detector import (
         compute_basket_fill_ratio,
@@ -821,6 +934,13 @@ async def _arbitrage_scan_loop(
     aggregate_total_legs = 0
 
     while not stop_event.is_set():
+        if kill_switch is not None and kill_switch.is_triggered:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=config.top_of_book_log_sec)
+            except asyncio.TimeoutError:
+                continue
+            continue
+
         graph = graph_holder.graph
         if graph is None:
             try:
@@ -906,16 +1026,16 @@ async def _arbitrage_scan_loop(
             continue
 
 
-async def _init_settlement_state(conn: Any) -> SettlementState:
+async def _init_settlement_state(conn: Any, *, calendar: Any | None = None) -> SettlementState:
     from soccer_bot.risk.calendar import CapitalCalendar
     from soccer_bot.settlement.reconciler import SettlementReconciler
 
-    calendar = CapitalCalendar()
-    reconciler = SettlementReconciler(calendar=calendar)
+    calendar_obj = calendar if calendar is not None else CapitalCalendar()
+    reconciler = SettlementReconciler(calendar=calendar_obj)
     settled_tickers = await _load_settled_tickers(conn)
     return SettlementState(
         settled_tickers=settled_tickers,
-        calendar=calendar,
+        calendar=calendar_obj,
         reconciler=reconciler,
     )
 

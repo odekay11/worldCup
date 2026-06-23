@@ -28,7 +28,8 @@ strategies:
   probability: false
 
 probability:
-  statsbomb_path: tests/fixtures/statsbomb_sample.json
+  statsbomb_path: data/statsbomb_priors.json
+  scan_interval_sec: 5.0
 
 subscription:
   tier1_max_tickers: 50

@@ -148,6 +148,13 @@ class PaperBroker:
     def position(self, ticker: str) -> Position:
         return self._positions.setdefault(ticker, Position())
 
+    def has_open_exposure(self, ticker: str) -> bool:
+        if self.position(ticker).qty != 0:
+            return True
+        return any(
+            order.status == "open" for order in self._orders_by_ticker.get(ticker, [])
+        )
+
     def _should_fill(self, order: PaperOrder, book: _BookState) -> bool:
         if order.side == "yes":
             ask = book.yes_ask

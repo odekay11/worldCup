@@ -303,7 +303,7 @@ async def test_run_subscribes_position_tickers_in_hibernate(tmp_path: Path) -> N
 
     original_wire = __import__("soccer_bot.main", fromlist=["_wire_execution_engine"])._wire_execution_engine
 
-    def _wire_with_broker(settings: Settings, config: object, store: object) -> object:
+    def _wire_with_broker(settings: Settings, config: object, store: object, **kwargs: object) -> object:
         from soccer_bot.main import ExecutionComponents
 
         components = original_wire(settings, config, store)  # type: ignore[arg-type]

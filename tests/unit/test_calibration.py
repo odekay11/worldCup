@@ -5,12 +5,31 @@ import math
 import pytest
 
 from soccer_bot.calibration.metrics import (
+    binary_contract_outcome,
     brier_score,
+    calibration_pairs_from_resolved,
     compute_calibration,
     load_resolved_fair_values,
     log_loss,
     reliability_bins,
 )
+
+
+def test_binary_contract_outcome_maps_match_result_suffixes() -> None:
+    assert binary_contract_outcome("KXMATCH-USA-ENG-H", "H") == "yes"
+    assert binary_contract_outcome("KXMATCH-USA-ENG-H", "A") == "no"
+    assert binary_contract_outcome("KXMATCH-USA-ENG-D", "D") == "yes"
+
+
+def test_calibration_pairs_from_resolved_accepts_match_outcomes() -> None:
+    rows = [
+        ("KXMATCH-USA-ENG-H", 0.6, "H"),
+        ("KXMATCH-USA-ENG-A", 0.2, "H"),
+    ]
+    pairs = calibration_pairs_from_resolved(rows)
+    result = compute_calibration(pairs)
+    assert result["n_samples"] == 2
+    assert result["brier_score"] is not None
 
 
 def test_brier_score_perfect_predictions() -> None:

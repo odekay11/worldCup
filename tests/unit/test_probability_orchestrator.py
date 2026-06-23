@@ -286,6 +286,95 @@ async def test_probability_scan_places_paper_order_on_positive_edge(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_probability_scan_skips_when_kill_switch_triggered(tmp_path: Path) -> None:
+    from soccer_bot.risk.kill_switch import KillSwitch, KillSwitchConfig
+
+    fixture_map_path = tmp_path / "fixture_map.yaml"
+    fixture_map_path.write_text(_extended_fixture_map_yaml(), encoding="utf-8")
+    conn = await init_db(tmp_path / "prob.db")
+    store = OrderBookStore()
+    home_ticker = "KXMATCH-USA-ENG-H"
+    store.apply_snapshot(
+        {
+            "ticker": home_ticker,
+            "yes": [[5, 100]],
+            "no": [[90, 100]],
+            "seq": 1,
+        }
+    )
+    runtime = ProbabilityRuntimeConfig(
+        statsbomb_path=STATSBOMB_FIXTURE,
+        fixture_map_path=fixture_map_path,
+        risk=RiskConfig(),
+    )
+    components = build_probability_components(conn, runtime, now_provider=lambda: FIXED_NOW)
+    kill_switch = KillSwitch(KillSwitchConfig())
+    kill_switch.trigger("test")
+
+    await run_probability_scan_once(
+        conn=conn,
+        store=store,
+        tickers=[home_ticker],
+        components=components,
+        recorder=FairValueRecorder(conn, now_provider=lambda: FIXED_NOW),
+        risk_manager=RiskManager(runtime.risk),
+        engine=None,
+        broker=None,
+        kill_switch=kill_switch,
+        now_provider=lambda: FIXED_NOW,
+    )
+
+    cursor = await conn.execute("SELECT COUNT(*) FROM fair_values")
+    count = (await cursor.fetchone())[0]
+    await conn.close()
+    assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_probability_scan_skips_existing_exposure(tmp_path: Path) -> None:
+    fixture_map_path = tmp_path / "fixture_map.yaml"
+    fixture_map_path.write_text(_extended_fixture_map_yaml(), encoding="utf-8")
+    conn = await init_db(tmp_path / "prob.db")
+    store = OrderBookStore()
+    home_ticker = "KXMATCH-USA-ENG-H"
+    store.apply_snapshot(
+        {
+            "ticker": home_ticker,
+            "yes": [[5, 100]],
+            "no": [[90, 100]],
+            "seq": 1,
+        }
+    )
+    runtime = ProbabilityRuntimeConfig(
+        statsbomb_path=STATSBOMB_FIXTURE,
+        fixture_map_path=fixture_map_path,
+        risk=RiskConfig(),
+    )
+    components = build_probability_components(conn, runtime, now_provider=lambda: FIXED_NOW)
+    broker = PaperBroker(fill_model="touch_cross")
+    broker.position(home_ticker).qty = 5
+
+    await run_probability_scan_once(
+        conn=conn,
+        store=store,
+        tickers=[home_ticker],
+        components=components,
+        recorder=FairValueRecorder(conn, now_provider=lambda: FIXED_NOW),
+        risk_manager=RiskManager(runtime.risk),
+        engine=None,
+        broker=broker,
+        now_provider=lambda: FIXED_NOW,
+    )
+
+    cursor = await conn.execute(
+        "SELECT action FROM decisions WHERE strategy = 'probability' AND action = 'skip:existing_exposure'"
+    )
+    rows = await cursor.fetchall()
+    await conn.close()
+    assert len(rows) == 1
+
+
+@pytest.mark.asyncio
 async def test_probability_scan_skips_missing_book(tmp_path: Path) -> None:
     fixture_map_path = tmp_path / "fixture_map.yaml"
     fixture_map_path.write_text(_extended_fixture_map_yaml(), encoding="utf-8")

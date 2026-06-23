@@ -170,6 +170,41 @@ async def test_ac1_passes_with_resolved_baskets_and_markets(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_ac2_passes_with_match_result_outcomes(tmp_path: Path) -> None:
+    from soccer_bot.persistence.db import init_db
+    from soccer_bot.persistence.writers import insert_fair_value, insert_resolution
+
+    conn = await init_db(tmp_path / "bot.db")
+    try:
+        ticker = "KXMATCH-USA-ENG-H"
+        await insert_fair_value(
+            conn,
+            {
+                "ticker": ticker,
+                "p_fair": 0.8,
+                "inputs_json": "{}",
+                "created_at": "2026-06-21T10:00:00Z",
+            },
+        )
+        await insert_resolution(
+            conn,
+            {
+                "ticker": ticker,
+                "outcome": "H",
+                "settled_at": "2026-06-22T20:00:00Z",
+            },
+        )
+
+        results = await evaluate_gates(conn, _default_config(), fill_model="queue_aware")
+    finally:
+        await conn.close()
+
+    ac2 = result_by_id(results, "AC-2")
+    assert ac2 is not None
+    assert ac2.passed is True
+
+
+@pytest.mark.asyncio
 async def test_ac2_fails_when_brier_too_high(tmp_path: Path) -> None:
     from soccer_bot.persistence.db import init_db
     from soccer_bot.persistence.writers import insert_fair_value, insert_resolution

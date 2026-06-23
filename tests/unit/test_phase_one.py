@@ -144,7 +144,7 @@ async def test_phase_one_trading_mode_live_rejects_execution() -> None:
     broker = PaperBroker(fill_model="touch_cross")
     engine = ExecutionEngine(_settings(trading_mode="live"), broker)
 
-    with pytest.raises(NotImplementedError, match="Live execution"):
+    with pytest.raises(RuntimeError, match="Live trading requires"):
         await engine.place_limit("KXMATCH-TEST", side="yes", price_cents=45, qty=1)
 
 

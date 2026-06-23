@@ -8,7 +8,11 @@ from typing import Any
 import aiosqlite
 import yaml
 
-from soccer_bot.calibration.metrics import compute_calibration, load_resolved_fair_values
+from soccer_bot.calibration.metrics import (
+    calibration_pairs_from_resolved,
+    compute_calibration,
+    load_resolved_fair_values,
+)
 from soccer_bot.settlement.reconciler import settlement_pnl_cents
 
 _DEFAULT_STARTING_CAPITAL_USD = 2000.0
@@ -281,13 +285,15 @@ async def evaluate_gates(
     )
 
     fair_value_rows = await load_resolved_fair_values(conn)
-    calibration_rows = [(p_fair, outcome) for _, p_fair, outcome in fair_value_rows]
+    calibration_rows = calibration_pairs_from_resolved(fair_value_rows)
     calibration = compute_calibration(calibration_rows)
     brier = calibration["brier_score"]
     log_loss_score = calibration["log_loss"]
     ac2_passed = False
     if brier is not None and log_loss_score is not None:
-        ac2_passed = brier < config.ac2_max_brier or log_loss_score < config.ac2_max_log_loss
+        ac2_passed = (
+            brier < config.ac2_max_brier and log_loss_score < config.ac2_max_log_loss
+        )
     results.append(
         GateResult(
             gate_id="AC-2",

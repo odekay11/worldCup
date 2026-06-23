@@ -12,7 +12,11 @@ from typing import Any
 import aiosqlite
 import yaml
 
-from soccer_bot.calibration.metrics import compute_calibration, load_resolved_fair_values
+from soccer_bot.calibration.metrics import (
+    calibration_pairs_from_resolved,
+    compute_calibration,
+    load_resolved_fair_values,
+)
 from soccer_bot.settlement.reconciler import settlement_pnl_cents
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -239,8 +243,7 @@ def fetch_recent_decisions(conn: sqlite3.Connection, limit: int = 50) -> list[di
 async def load_calibration(db_path: Path) -> dict[str, Any]:
     async with aiosqlite.connect(db_path) as conn:
         rows = await load_resolved_fair_values(conn)
-    pairs = [(p_fair, outcome) for _, p_fair, outcome in rows]
-    return compute_calibration(pairs)
+    return compute_calibration(calibration_pairs_from_resolved(rows))
 
 
 def hibernate_status(config: dict[str, Any], *, today: date | None = None) -> dict[str, Any]:

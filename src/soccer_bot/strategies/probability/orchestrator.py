@@ -13,7 +13,7 @@ from soccer_bot.adapters.statsbomb_loader import load_xg_priors, seed_elo_rating
 from soccer_bot.adapters.soccer_feed import load_fixture_bindings
 from soccer_bot.market_data.orderbook import OrderBookStore
 from soccer_bot.persistence.writers import insert_decision
-from soccer_bot.risk.manager import RiskConfig, RiskManager
+from soccer_bot.risk.manager import RiskConfig, RiskDecision, RiskManager, TradeIntent
 from soccer_bot.strategies.probability.adapter import (
     FixtureBinding,
     FixtureBoundMatchResultModel,
@@ -24,7 +24,7 @@ from soccer_bot.strategies.probability.recorder import FairValueRecorder
 logger = logging.getLogger(__name__)
 
 _OUTCOMES = ("home", "draw", "away")
-DEFAULT_STATSBOMB_PATH = Path("tests/fixtures/statsbomb_sample.json")
+DEFAULT_STATSBOMB_PATH = Path("data/statsbomb_priors.json")
 
 
 @dataclass(frozen=True)
@@ -93,6 +93,25 @@ def _ticker_to_fixture_map(bindings: Mapping[int, FixtureBinding]) -> dict[str, 
     return mapping
 
 
+def _cluster_id(ticker: str) -> str:
+    prefix, _, suffix = ticker.rpartition("-")
+    if suffix.upper() in {"H", "D", "A"} and prefix:
+        return prefix
+    return ticker
+
+
+def _broker_has_exposure(broker: Any | None, ticker: str) -> bool:
+    if broker is None:
+        return False
+    has_open = getattr(broker, "has_open_exposure", None)
+    if callable(has_open):
+        return bool(has_open(ticker))
+    position = getattr(broker, "position", None)
+    if callable(position):
+        return getattr(position(ticker), "qty", 0) != 0
+    return False
+
+
 async def probability_scan_loop(
     *,
     stop_event: Any,
@@ -102,12 +121,14 @@ async def probability_scan_loop(
     config: ProbabilityRuntimeConfig,
     execution_engine: Any | None = None,
     broker: Any | None = None,
+    risk_manager: RiskManager | None = None,
+    kill_switch: Any | None = None,
     now_provider: Callable[[], datetime] | None = None,
 ) -> None:
     now = now_provider or (lambda: datetime.now(UTC))
     components = build_probability_components(conn, config, now_provider=now)
     recorder = FairValueRecorder(conn, now_provider=now)
-    risk_manager = RiskManager(config.risk)
+    manager = risk_manager or RiskManager(config.risk)
 
     if components.model is None:
         logger.warning("Probability scan loop idle: model unavailable.")
@@ -119,15 +140,23 @@ async def probability_scan_loop(
         return
 
     while not stop_event.is_set():
+        if kill_switch is not None and kill_switch.is_triggered:
+            try:
+                await _wait_for_interval(stop_event, config.scan_interval_sec)
+            except asyncio.CancelledError:
+                raise
+            continue
+
         await run_probability_scan_once(
             conn=conn,
             store=store,
             tickers=tickers,
             components=components,
             recorder=recorder,
-            risk_manager=risk_manager,
+            risk_manager=manager,
             engine=execution_engine,
             broker=broker,
+            kill_switch=kill_switch,
             now_provider=now,
         )
         try:
@@ -146,9 +175,12 @@ async def run_probability_scan_once(
     risk_manager: RiskManager,
     engine: Any | None,
     broker: Any | None,
+    kill_switch: Any | None = None,
     now_provider: Callable[[], datetime],
 ) -> None:
     if components.model is None:
+        return
+    if kill_switch is not None and kill_switch.is_triggered:
         return
 
     recorded_fixtures: set[int] = set()
@@ -269,6 +301,17 @@ async def run_probability_scan_once(
             logger.info("probability_skip ticker=%s reason=zero_size", ticker)
             continue
 
+        if _broker_has_exposure(broker, ticker):
+            await _log_skip(
+                conn,
+                ticker=ticker,
+                action="skip:existing_exposure",
+                reason={"ticker": ticker, "fixture_id": fixture_id},
+                now_provider=now_provider,
+            )
+            logger.info("probability_skip ticker=%s reason=existing_exposure", ticker)
+            continue
+
         if engine is None:
             await _log_skip(
                 conn,
@@ -278,6 +321,33 @@ async def run_probability_scan_once(
                 now_provider=now_provider,
             )
             logger.info("probability_skip ticker=%s reason=no_execution", ticker)
+            continue
+
+        intent = TradeIntent(
+            ticker=ticker,
+            side="yes",
+            qty=qty,
+            price_cents=yes_ask,
+            cluster_id=_cluster_id(ticker),
+        )
+        approval: RiskDecision = risk_manager.approve_trade(intent)
+        if not approval.allowed:
+            await _log_skip(
+                conn,
+                ticker=ticker,
+                action="skip:risk_rejected",
+                reason={
+                    "ticker": ticker,
+                    "fixture_id": fixture_id,
+                    "reason": approval.reason,
+                },
+                now_provider=now_provider,
+            )
+            logger.info(
+                "probability_skip ticker=%s reason=risk_rejected detail=%s",
+                ticker,
+                approval.reason,
+            )
             continue
 
         if broker is not None:
