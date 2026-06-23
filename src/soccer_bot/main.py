@@ -1,0 +1,698 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import inspect
+import json
+import logging
+import os
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import yaml
+
+from soccer_bot.adapters.kalshi_rest import list_open_markets
+from soccer_bot.adapters.kalshi_ws import KalshiWsClient
+from soccer_bot.config import Settings
+from soccer_bot.market_data.orderbook import OrderBookStore
+from soccer_bot.market_data.subscription import filter_soccer_markets, tiered_subscription
+from soccer_bot.market_graph.loader import load_market_graph
+from soccer_bot.market_graph.models import MarketGraph
+from soccer_bot.persistence.db import init_db
+from soccer_bot.persistence.writers import insert_market_snapshots
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DB_PATH = Path("data/bot.db")
+DEFAULT_SNAPSHOT_FLUSH_SEC = 3.0
+DEFAULT_TOP_OF_BOOK_LOG_SEC = 5.0
+DEFAULT_MARKET_GRAPH_REFRESH_SEC = 3600.0
+DEFAULT_MARKET_GRAPH_OVERRIDES_PATH = Path("config/market_graph.yaml")
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    arbitrage: bool = True
+    probability: bool = False
+
+
+@dataclass(frozen=True)
+class MainConfig:
+    db_path: Path = DEFAULT_DB_PATH
+    paper_fill_model: str | None = None
+    tier1_max_tickers: int = 50
+    tier1_hours_before_kickoff: int = 24
+    snapshot_flush_sec: float = DEFAULT_SNAPSHOT_FLUSH_SEC
+    top_of_book_log_sec: float = DEFAULT_TOP_OF_BOOK_LOG_SEC
+    market_graph_refresh_sec: float = DEFAULT_MARKET_GRAPH_REFRESH_SEC
+    market_graph_overrides_path: Path = DEFAULT_MARKET_GRAPH_OVERRIDES_PATH
+    strategies: StrategyConfig = StrategyConfig()
+    default_order_mode: str = "maker"
+    partial_basket_timeout_sec: float = 30.0
+    taker_slippage_cap_cents: int = 5
+
+
+@dataclass
+class ExecutionComponents:
+    engine: Any | None = None
+    broker: Any | None = None
+    basket_executor: Any | None = None
+
+
+@dataclass
+class MarketGraphHolder:
+    graph: MarketGraph | None = None
+
+
+def load_optional_yaml_config(config_path: str | Path | None) -> dict[str, Any]:
+    if config_path is None:
+        return {}
+
+    path = Path(config_path)
+    if not path.exists():
+        logger.warning("Config file %s not found; using defaults/env.", path)
+        return {}
+
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
+    subscription = yaml_config.get("subscription")
+    paper = yaml_config.get("paper")
+    persistence = yaml_config.get("persistence")
+    market_graph = yaml_config.get("market_graph")
+    strategies = yaml_config.get("strategies")
+    execution = yaml_config.get("execution")
+    kill_switch = yaml_config.get("kill_switch")
+
+    tier1_max = _int_config(subscription, "tier1_max_tickers", 50)
+    tier1_hours = _int_config(subscription, "tier1_hours_before_kickoff", 24)
+    fill_model = _str_config(paper, "fill_model")
+    db_path = Path(_str_config(persistence, "db_path") or str(DEFAULT_DB_PATH))
+    snapshot_flush_sec = _float_config(
+        persistence,
+        "snapshot_flush_sec",
+        DEFAULT_SNAPSHOT_FLUSH_SEC,
+    )
+    top_of_book_log_sec = _float_config(
+        persistence,
+        "top_of_book_log_sec",
+        DEFAULT_TOP_OF_BOOK_LOG_SEC,
+    )
+    market_graph_refresh_sec = _float_config(
+        market_graph,
+        "refresh_sec",
+        DEFAULT_MARKET_GRAPH_REFRESH_SEC,
+    )
+    overrides_path = Path(
+        _str_config(market_graph, "overrides_path") or str(DEFAULT_MARKET_GRAPH_OVERRIDES_PATH)
+    )
+    strategy_config = StrategyConfig(
+        arbitrage=_bool_config(strategies, "arbitrage", True),
+        probability=_bool_config(strategies, "probability", False),
+    )
+    default_order_mode = _str_config(execution, "default_order_mode") or "maker"
+    partial_basket_timeout_sec = _float_config(paper, "partial_basket_timeout_sec", 30.0)
+    taker_slippage_cap_cents = _int_config(kill_switch, "max_unwind_slippage_cents", 5)
+
+    return MainConfig(
+        db_path=db_path,
+        paper_fill_model=fill_model,
+        tier1_max_tickers=tier1_max,
+        tier1_hours_before_kickoff=tier1_hours,
+        snapshot_flush_sec=snapshot_flush_sec,
+        top_of_book_log_sec=top_of_book_log_sec,
+        market_graph_refresh_sec=market_graph_refresh_sec,
+        market_graph_overrides_path=overrides_path,
+        strategies=strategy_config,
+        default_order_mode=default_order_mode,
+        partial_basket_timeout_sec=partial_basket_timeout_sec,
+        taker_slippage_cap_cents=taker_slippage_cap_cents,
+    )
+
+
+async def discover_tier1_tickers(
+    settings: Settings,
+    config: MainConfig,
+    *,
+    rest_list_markets: Callable[[Settings], list[dict[str, Any]] | Awaitable[list[dict[str, Any]]]] = list_open_markets,
+    now_provider: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> list[str]:
+    markets: list[dict[str, Any]]
+    try:
+        maybe_markets = rest_list_markets(settings)
+        markets = await maybe_markets if inspect.isawaitable(maybe_markets) else maybe_markets
+    except Exception:
+        logger.exception("Failed to list open markets from Kalshi REST.")
+        return _fallback_tickers_from_env()
+
+    soccer_markets = filter_soccer_markets(markets)
+    tiers = tiered_subscription(
+        soccer_markets,
+        now=now_provider(),
+        open_position_tickers=set(),
+        tier1_max_tickers=config.tier1_max_tickers,
+        tier1_hours_before_kickoff=config.tier1_hours_before_kickoff,
+    )
+    tier1 = [ticker for ticker in tiers["tier1"] if ticker]
+    if tier1:
+        return tier1
+    return _fallback_tickers_from_env()
+
+
+def _fallback_tickers_from_env() -> list[str]:
+    raw = os.getenv("KALSHI_SUBSCRIBE_TICKERS", "")
+    return [ticker.strip() for ticker in raw.split(",") if ticker.strip()]
+
+
+async def run(
+    *,
+    config_path: str | Path | None = "config/default.yaml",
+    settings: Settings | None = None,
+    ws_client_factory: Callable[[Settings, OrderBookStore], Any] = KalshiWsClient,
+    rest_list_markets: Callable[[Settings], list[dict[str, Any]] | Awaitable[list[dict[str, Any]]]] = list_open_markets,
+    run_duration_sec: float | None = None,
+    now_provider: Callable[[], datetime] = lambda: datetime.now(UTC),
+    market_graph_holder: MarketGraphHolder | None = None,
+    load_market_graph_fn: Callable[..., MarketGraph] = load_market_graph,
+    market_graph_overrides_path: Path | None = None,
+) -> int:
+    settings_obj = settings or Settings()
+    yaml_config = load_optional_yaml_config(config_path)
+    main_config = resolve_main_config(yaml_config)
+
+    conn = await init_db(main_config.db_path)
+    store = OrderBookStore()
+    ws_client = ws_client_factory(settings_obj, store)
+
+    tier1_tickers = await discover_tier1_tickers(
+        settings_obj,
+        main_config,
+        rest_list_markets=rest_list_markets,
+        now_provider=now_provider,
+    )
+    if not tier1_tickers:
+        logger.warning("No tier1 tickers discovered; continuing without subscriptions.")
+
+    await ws_client.connect()
+    if tier1_tickers:
+        await ws_client.subscribe_orderbook(tier1_tickers)
+        logger.info("Subscribed to %d tier1 tickers.", len(tier1_tickers))
+
+    execution = _wire_execution_engine(settings_obj, main_config, store)
+
+    graph_holder = market_graph_holder or MarketGraphHolder()
+    graph_overrides_path = market_graph_overrides_path or main_config.market_graph_overrides_path
+
+    stop_event = asyncio.Event()
+    recv_task = asyncio.create_task(
+        _recv_loop(
+            ws_client,
+            stop_event,
+            store=store,
+            broker=execution.broker,
+            tickers=tier1_tickers,
+        )
+    )
+    snapshot_task = asyncio.create_task(
+        _snapshot_flush_loop(
+            stop_event=stop_event,
+            conn=conn,
+            store=store,
+            tickers=tier1_tickers,
+            interval_sec=main_config.snapshot_flush_sec,
+        )
+    )
+    log_task = asyncio.create_task(
+        _top_of_book_log_loop(
+            stop_event=stop_event,
+            store=store,
+            tickers=tier1_tickers,
+            interval_sec=main_config.top_of_book_log_sec,
+        )
+    )
+    market_graph_task = asyncio.create_task(
+        _market_graph_refresh_loop(
+            stop_event=stop_event,
+            settings=settings_obj,
+            holder=graph_holder,
+            rest_list_markets=rest_list_markets,
+            load_market_graph_fn=load_market_graph_fn,
+            overrides_path=graph_overrides_path,
+            interval_sec=main_config.market_graph_refresh_sec,
+        )
+    )
+    arbitrage_task: asyncio.Task[None] | None = None
+    if main_config.strategies.arbitrage and not main_config.strategies.probability:
+        arbitrage_task = asyncio.create_task(
+            _arbitrage_scan_loop(
+                stop_event=stop_event,
+                conn=conn,
+                store=store,
+                tickers=tier1_tickers,
+                graph_holder=graph_holder,
+                config=main_config,
+                execution=execution,
+            )
+        )
+
+    try:
+        if run_duration_sec is None:
+            await asyncio.Event().wait()
+        elif run_duration_sec > 0:
+            await asyncio.sleep(run_duration_sec)
+    except asyncio.CancelledError:
+        logger.info("Received cancellation; shutting down.")
+    finally:
+        stop_event.set()
+        tasks = [recv_task, snapshot_task, log_task, market_graph_task]
+        if arbitrage_task is not None:
+            tasks.append(arbitrage_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await ws_client.close()
+        await conn.close()
+    return 0
+
+
+async def _market_graph_refresh_loop(
+    *,
+    stop_event: asyncio.Event,
+    settings: Settings,
+    holder: MarketGraphHolder,
+    rest_list_markets: Callable[[Settings], list[dict[str, Any]] | Awaitable[list[dict[str, Any]]]],
+    load_market_graph_fn: Callable[..., MarketGraph],
+    overrides_path: Path,
+    interval_sec: float,
+) -> None:
+    while not stop_event.is_set():
+        await _refresh_market_graph(
+            settings=settings,
+            holder=holder,
+            rest_list_markets=rest_list_markets,
+            load_market_graph_fn=load_market_graph_fn,
+            overrides_path=overrides_path,
+        )
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def _refresh_market_graph(
+    *,
+    settings: Settings,
+    holder: MarketGraphHolder,
+    rest_list_markets: Callable[[Settings], list[dict[str, Any]] | Awaitable[list[dict[str, Any]]]],
+    load_market_graph_fn: Callable[..., MarketGraph],
+    overrides_path: Path,
+) -> None:
+    try:
+        maybe_markets = rest_list_markets(settings)
+        markets = await maybe_markets if inspect.isawaitable(maybe_markets) else maybe_markets
+        soccer_markets = filter_soccer_markets(markets)
+        holder.graph = load_market_graph_fn(soccer_markets, overrides_path=overrides_path)
+        logger.info(
+            "Market graph refreshed: %d partition sets, %d implication edges from %d soccer markets.",
+            len(holder.graph.partition_sets),
+            len(holder.graph.implication_edges),
+            len(soccer_markets),
+        )
+    except Exception:
+        logger.exception("Failed to refresh market graph.")
+
+
+async def _recv_loop(
+    ws_client: Any,
+    stop_event: asyncio.Event,
+    *,
+    store: OrderBookStore,
+    broker: Any | None = None,
+    tickers: list[str] | None = None,
+) -> None:
+    while not stop_event.is_set():
+        try:
+            await ws_client.recv_one(timeout=10.0)
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("WebSocket receive loop error.")
+            await asyncio.sleep(1.0)
+            continue
+
+        if broker is not None:
+            sync_paper_broker_tickers(store, broker, tickers or [])
+
+
+async def _snapshot_flush_loop(
+    *,
+    stop_event: asyncio.Event,
+    conn: Any,
+    store: OrderBookStore,
+    tickers: list[str],
+    interval_sec: float,
+) -> None:
+    while not stop_event.is_set():
+        await _flush_snapshots(conn=conn, store=store, tickers=tickers)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def _flush_snapshots(*, conn: Any, store: OrderBookStore, tickers: list[str]) -> None:
+    rows: list[dict[str, Any]] = []
+    received_at = datetime.now(UTC).isoformat()
+    for ticker in tickers:
+        try:
+            book = store.get(ticker)
+        except KeyError:
+            continue
+        rows.append(
+            {
+                "ticker": book.ticker,
+                "seq": book.seq,
+                "book_json": json.dumps(
+                    {
+                        "yes_bids": [
+                            {"price_cents": level.price_cents, "size": level.size}
+                            for level in book.yes_bids
+                        ],
+                        "no_bids": [
+                            {"price_cents": level.price_cents, "size": level.size}
+                            for level in book.no_bids
+                        ],
+                    }
+                ),
+                "received_at": received_at,
+            }
+        )
+    if rows:
+        await insert_market_snapshots(conn, rows)
+
+
+async def _top_of_book_log_loop(
+    *,
+    stop_event: asyncio.Event,
+    store: OrderBookStore,
+    tickers: list[str],
+    interval_sec: float,
+) -> None:
+    while not stop_event.is_set():
+        await asyncio.sleep(interval_sec)
+        for ticker in tickers:
+            try:
+                book = store.get(ticker)
+            except KeyError:
+                continue
+            yes_bid = book.yes_bids[0].price_cents if book.yes_bids else None
+            no_bid = book.no_bids[0].price_cents if book.no_bids else None
+            logger.info(
+                "top_of_book ticker=%s yes_bid=%s no_bid=%s yes_ask=%s no_ask=%s seq=%s",
+                ticker,
+                yes_bid,
+                no_bid,
+                book.yes_ask,
+                book.no_ask,
+                book.seq,
+            )
+
+
+def _wire_execution_engine(
+    settings: Settings,
+    config: MainConfig,
+    store: OrderBookStore,
+) -> ExecutionComponents:
+    try:
+        from soccer_bot.execution.basket import BasketExecutor
+        from soccer_bot.execution.engine import ExecutionEngine
+        from soccer_bot.execution.paper_broker import PaperBroker
+    except Exception:
+        logger.info("Execution modules unavailable in this branch; skipping execution wiring.")
+        return ExecutionComponents()
+
+    candidates = {
+        "settings": settings,
+        "store": store,
+        "fill_model": config.paper_fill_model,
+    }
+    try:
+        broker = _construct_from_signature(PaperBroker, candidates)
+        engine = _construct_from_signature(
+            ExecutionEngine,
+            {**candidates, "broker": broker, "paper_broker": broker},
+        )
+        basket_executor = BasketExecutor(
+            engine,
+            broker,
+            partial_timeout_sec=config.partial_basket_timeout_sec,
+            slippage_cap_cents=config.taker_slippage_cap_cents,
+        )
+        logger.info("ExecutionEngine and PaperBroker initialized for paper trading.")
+        return ExecutionComponents(
+            engine=engine,
+            broker=broker,
+            basket_executor=basket_executor,
+        )
+    except Exception:
+        logger.exception("Failed to initialize execution components; running without execution.")
+        return ExecutionComponents()
+
+
+def _collect_books(
+    store: OrderBookStore,
+    tickers: list[str],
+    graph: MarketGraph | None,
+) -> dict[str, Any]:
+    from soccer_bot.types import OrderBook
+
+    candidate_tickers = set(tickers)
+    if graph is not None:
+        for partition in graph.partition_sets:
+            candidate_tickers.update(partition.tickers)
+        for edge in graph.implication_edges:
+            candidate_tickers.add(edge.narrow_ticker)
+            candidate_tickers.add(edge.broad_ticker)
+
+    books: dict[str, OrderBook] = {}
+    for ticker in candidate_tickers:
+        try:
+            books[ticker] = store.get(ticker)
+        except KeyError:
+            continue
+    return books
+
+
+def sync_paper_broker_from_book(broker: Any, book: Any) -> None:
+    yes_size_at_price = book.no_bids[0].size if book.no_bids else 0
+    no_size_at_price = book.yes_bids[0].size if book.yes_bids else 0
+    broker.on_book_update(
+        book.ticker,
+        yes_ask=book.yes_ask,
+        no_ask=book.no_ask,
+        yes_size_at_price=yes_size_at_price,
+        no_size_at_price=no_size_at_price,
+    )
+
+
+def sync_paper_broker_tickers(
+    store: OrderBookStore,
+    broker: Any,
+    tickers: list[str],
+) -> None:
+    for ticker in tickers:
+        try:
+            book = store.get(ticker)
+        except KeyError:
+            continue
+        sync_paper_broker_from_book(broker, book)
+
+
+async def _arbitrage_scan_loop(
+    *,
+    stop_event: asyncio.Event,
+    conn: Any,
+    store: OrderBookStore,
+    tickers: list[str],
+    graph_holder: MarketGraphHolder,
+    config: MainConfig,
+    execution: ExecutionComponents,
+) -> None:
+    from soccer_bot.strategies.arbitrage.detector import (
+        compute_basket_fill_ratio,
+        detect_arb_opportunities,
+        log_arb_decision,
+        log_basket_fill_metric,
+        opportunities_to_basket_legs,
+    )
+    from soccer_bot.strategies.arbitrage.ranker import rank_opportunities
+
+    aggregate_filled_legs = 0
+    aggregate_total_legs = 0
+
+    while not stop_event.is_set():
+        graph = graph_holder.graph
+        if graph is None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=config.top_of_book_log_sec)
+            except asyncio.TimeoutError:
+                continue
+            continue
+
+        books = _collect_books(store, tickers, graph)
+        if not books:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=config.top_of_book_log_sec)
+            except asyncio.TimeoutError:
+                continue
+            continue
+
+        opportunities = detect_arb_opportunities(
+            books,
+            graph,
+            mode=config.default_order_mode,
+            buffer_cents=1,
+        )
+        ranked = rank_opportunities(opportunities)
+
+        for opportunity in ranked:
+            await log_arb_decision(conn, opportunity, action="detected")
+            logger.info(
+                "arb_detected kind=%s source=%s edge=%s roic=%.4f max_qty=%s",
+                opportunity.kind,
+                opportunity.source_id,
+                opportunity.edge_cents,
+                opportunity.return_on_capital,
+                opportunity.max_qty,
+            )
+
+        if (
+            ranked
+            and execution.basket_executor is not None
+            and execution.engine is not None
+        ):
+            if execution.broker is not None:
+                sync_paper_broker_tickers(store, execution.broker, list(books.keys()))
+            top = ranked[0]
+            legs = opportunities_to_basket_legs(top)
+            result = await execution.basket_executor.execute(legs)
+            filled_legs, total_legs, fill_ratio = compute_basket_fill_ratio(result)
+            aggregate_filled_legs += filled_legs
+            aggregate_total_legs += total_legs
+            aggregate_fill_ratio = (
+                aggregate_filled_legs / aggregate_total_legs
+                if aggregate_total_legs
+                else 0.0
+            )
+            await log_arb_decision(
+                conn,
+                top,
+                action=f"executed:{result.status}",
+            )
+            await log_basket_fill_metric(
+                conn,
+                result,
+                source_id=top.source_id,
+                aggregate_fill_ratio=aggregate_fill_ratio,
+            )
+            logger.info(
+                "arb_executed source=%s status=%s basket_id=%s",
+                top.source_id,
+                result.status,
+                result.basket_id,
+            )
+            logger.info(
+                "basket_fill_ratio basket_id=%s filled_legs=%d total_legs=%d fill_ratio=%.4f aggregate_fill_ratio=%.4f",
+                result.basket_id,
+                filled_legs,
+                total_legs,
+                fill_ratio,
+                aggregate_fill_ratio,
+            )
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=config.top_of_book_log_sec)
+        except asyncio.TimeoutError:
+            continue
+
+
+def _construct_from_signature(cls: type[Any], values: dict[str, Any]) -> Any:
+    signature = inspect.signature(cls)
+    kwargs: dict[str, Any] = {}
+    for name, parameter in signature.parameters.items():
+        if name in {"self", "args", "kwargs"}:
+            continue
+        if parameter.kind in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        } and name in values and values[name] is not None:
+            kwargs[name] = values[name]
+    return cls(**kwargs)
+
+
+def _bool_config(source: Any, key: str, default: bool) -> bool:
+    if not isinstance(source, dict):
+        return default
+    value = source.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _int_config(source: Any, key: str, default: int) -> int:
+    if not isinstance(source, dict):
+        return default
+    value = source.get(key)
+    if value is None:
+        return default
+    return int(value)
+
+
+def _str_config(source: Any, key: str) -> str | None:
+    if not isinstance(source, dict):
+        return None
+    value = source.get(key)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _float_config(source: Any, key: str, default: float) -> float:
+    if not isinstance(source, dict):
+        return default
+    value = source.get(key)
+    if value is None:
+        return default
+    return float(value)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Soccer bot main loop")
+    parser.add_argument("--config", default="config/default.yaml", help="Path to YAML config file")
+    return parser.parse_args(argv)
+
+
+def cli(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    args = parse_args(argv)
+    try:
+        return asyncio.run(run(config_path=args.config))
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user.")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

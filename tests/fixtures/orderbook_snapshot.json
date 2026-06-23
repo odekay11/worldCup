@@ -1,0 +1,29 @@
+{
+  "snapshot": {
+    "type": "orderbook_snapshot",
+    "ticker": "KXMATCH-EXAMPLE",
+    "seq": 1200,
+    "yes": [
+      { "price": 47, "size": 150 },
+      { "price": 45, "size": 95 }
+    ],
+    "no": [
+      { "price": 52, "size": 140 },
+      { "price": 54, "size": 70 }
+    ]
+  },
+  "delta": {
+    "type": "orderbook_delta",
+    "ticker": "KXMATCH-EXAMPLE",
+    "seq": 1201,
+    "yes": [
+      { "price": 48, "size": 60 },
+      { "price": 47, "size": 130 }
+    ],
+    "no": [
+      { "price": 54, "size": 0 }
+    ]
+  },
+  "expected_best_yes_bid": 48,
+  "expected_seq": 1201
+}

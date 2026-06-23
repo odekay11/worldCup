@@ -1,0 +1,6 @@
+# Manual overrides for market graph exceptions.
+# Builder auto-generates base partition sets and unconditional edges.
+# Refresh interval is configured in config/default.yaml (market_graph.refresh_sec).
+
+partition_sets: []
+implication_edges: []

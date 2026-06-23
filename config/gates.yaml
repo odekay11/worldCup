@@ -1,0 +1,12 @@
+# Go-live gates — copy to gates.locked.yaml when paper trading starts; do not edit locked file.
+ac1_arb_min_baskets: 20
+ac1_prob_min_markets: 50
+ac2_max_brier: 0.22
+ac2_max_log_loss: 0.65
+ac3_min_fill_ratio: 0.70
+ac3_min_net_pnl_usd: 0
+ac4_max_recon_usd: 5
+ac4_max_recon_pct: 0.02
+ac6_max_drawdown_pct: 0.15
+ac7_live_pilot_max_usd: 200
+required_fill_model: queue_aware

@@ -1,0 +1,46 @@
+paper:
+  fill_model: queue_aware
+  partial_basket_timeout_sec: 30
+
+execution:
+  default_order_mode: maker
+  taker_slippage_cap_cents: 5
+
+risk:
+  starting_capital_usd: 2000
+  max_single_market_usd: 100
+  max_portfolio_deployed_usd: 1600
+  max_cluster_usd: 300
+  max_long_dated_pct: 0.40
+  long_dated_days: 7
+  daily_loss_halt_usd: 100
+  drawdown_halt_pct: 0.15
+  kelly_fraction: 0.25
+  live_pilot_max_usd: 200
+
+kill_switch:
+  flatten_on_trigger: true
+  max_unwind_slippage_cents: 5
+  hold_if_slippage_exceeded: true
+
+strategies:
+  arbitrage: true
+  probability: false
+
+subscription:
+  tier1_max_tickers: 50
+  tier1_hours_before_kickoff: 24
+
+market_graph:
+  refresh_sec: 3600
+  overrides_path: config/market_graph.yaml
+
+soccer_feed:
+  provider: api-football
+  league_id: 1
+  season: 2026
+  in_play_poll_seconds: 60
+
+hibernate:
+  auto_after: "2026-07-20"
+  enabled: false
