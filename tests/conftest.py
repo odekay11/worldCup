@@ -11,6 +11,15 @@ from soccer_bot.config import Settings
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "integration: marks tests as integration tests")
+    _apply_dotenv_to_environ()
+
+
+def _apply_dotenv_to_environ() -> None:
+    env_path = Path(".env")
+    if not env_path.exists():
+        return
+    for key, value in _load_env_values(env_path).items():
+        os.environ.setdefault(key, value)
 
 
 @pytest.fixture

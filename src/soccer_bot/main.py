@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -32,6 +32,26 @@ DEFAULT_MARKET_GRAPH_REFRESH_SEC = 3600.0
 DEFAULT_MARKET_GRAPH_OVERRIDES_PATH = Path("config/market_graph.yaml")
 
 
+DEFAULT_FIXTURE_MAP_PATH = Path("config/fixture_map.yaml")
+FINISHED_MATCH_STATUSES = frozenset({"FT", "AET", "PEN", "AWD", "WO"})
+
+
+@dataclass(frozen=True)
+class SettlementConfig:
+    enabled: bool = True
+    poll_sec: float = 60.0
+    fixture_map_path: Path = DEFAULT_FIXTURE_MAP_PATH
+    league_id: int = 1
+    season: int = 2026
+
+
+@dataclass
+class SettlementState:
+    settled_tickers: set[str]
+    calendar: Any
+    reconciler: Any
+
+
 @dataclass(frozen=True)
 class StrategyConfig:
     arbitrage: bool = True
@@ -52,6 +72,7 @@ class MainConfig:
     default_order_mode: str = "maker"
     partial_basket_timeout_sec: float = 30.0
     taker_slippage_cap_cents: int = 5
+    settlement: SettlementConfig = SettlementConfig()
 
 
 @dataclass
@@ -87,6 +108,8 @@ def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
     strategies = yaml_config.get("strategies")
     execution = yaml_config.get("execution")
     kill_switch = yaml_config.get("kill_switch")
+    soccer_feed = yaml_config.get("soccer_feed")
+    settlement_yaml = yaml_config.get("settlement")
 
     tier1_max = _int_config(subscription, "tier1_max_tickers", 50)
     tier1_hours = _int_config(subscription, "tier1_hours_before_kickoff", 24)
@@ -117,6 +140,15 @@ def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
     default_order_mode = _str_config(execution, "default_order_mode") or "maker"
     partial_basket_timeout_sec = _float_config(paper, "partial_basket_timeout_sec", 30.0)
     taker_slippage_cap_cents = _int_config(kill_switch, "max_unwind_slippage_cents", 5)
+    settlement_config = SettlementConfig(
+        enabled=_bool_config(settlement_yaml, "enabled", True),
+        poll_sec=_float_config(soccer_feed, "in_play_poll_seconds", 60.0),
+        fixture_map_path=Path(
+            _str_config(settlement_yaml, "fixture_map_path") or str(DEFAULT_FIXTURE_MAP_PATH)
+        ),
+        league_id=_int_config(soccer_feed, "league_id", 1),
+        season=_int_config(soccer_feed, "season", 2026),
+    )
 
     return MainConfig(
         db_path=db_path,
@@ -131,6 +163,7 @@ def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
         default_order_mode=default_order_mode,
         partial_basket_timeout_sec=partial_basket_timeout_sec,
         taker_slippage_cap_cents=taker_slippage_cap_cents,
+        settlement=settlement_config,
     )
 
 
@@ -259,6 +292,35 @@ async def run(
             )
         )
 
+    settlement_task: asyncio.Task[None] | None = None
+    settlement_state: SettlementState | None = None
+    if (
+        main_config.settlement.enabled
+        and settings_obj.api_football_key
+        and execution.broker is not None
+    ):
+        settlement_state = await _init_settlement_state(conn)
+        settlement_task = asyncio.create_task(
+            _settlement_loop(
+                stop_event=stop_event,
+                conn=conn,
+                settings=settings_obj,
+                config=main_config,
+                broker=execution.broker,
+                state=settlement_state,
+                rest_list_markets=rest_list_markets,
+            )
+        )
+        logger.info(
+            "Settlement loop enabled (poll_sec=%.1f, fixture_map=%s).",
+            main_config.settlement.poll_sec,
+            main_config.settlement.fixture_map_path,
+        )
+    elif main_config.settlement.enabled and not settings_obj.api_football_key:
+        logger.warning(
+            "Settlement enabled but API_FOOTBALL_KEY is missing; settlement loop not started."
+        )
+
     try:
         if run_duration_sec is None:
             await asyncio.Event().wait()
@@ -271,6 +333,8 @@ async def run(
         tasks = [recv_task, snapshot_task, log_task, market_graph_task]
         if arbitrage_task is not None:
             tasks.append(arbitrage_task)
+        if settlement_task is not None:
+            tasks.append(settlement_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -618,6 +682,195 @@ async def _arbitrage_scan_loop(
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=config.top_of_book_log_sec)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def _init_settlement_state(conn: Any) -> SettlementState:
+    from soccer_bot.risk.calendar import CapitalCalendar
+    from soccer_bot.settlement.reconciler import SettlementReconciler
+
+    calendar = CapitalCalendar()
+    reconciler = SettlementReconciler(calendar=calendar)
+    settled_tickers = await _load_settled_tickers(conn)
+    return SettlementState(
+        settled_tickers=settled_tickers,
+        calendar=calendar,
+        reconciler=reconciler,
+    )
+
+
+async def _load_settled_tickers(conn: Any) -> set[str]:
+    cursor = await conn.execute("SELECT ticker FROM resolutions")
+    rows = await cursor.fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def _entry_prices_for_broker(broker: Any) -> dict[str, int]:
+    prices: dict[str, int] = {}
+    orders_by_ticker = getattr(broker, "_orders_by_ticker", {})
+    positions = getattr(broker, "_positions", {})
+    for ticker, position in positions.items():
+        qty = getattr(position, "qty", 0)
+        if qty == 0:
+            continue
+        side = "yes" if qty > 0 else "no"
+        orders = [
+            order
+            for order in orders_by_ticker.get(ticker, [])
+            if getattr(order, "status", "") == "filled" and getattr(order, "side", "") == side
+        ]
+        if not orders:
+            continue
+        total_qty = sum(getattr(order, "qty", 0) for order in orders)
+        if total_qty <= 0:
+            continue
+        weighted = sum(
+            getattr(order, "price_cents", 0) * getattr(order, "qty", 0) for order in orders
+        )
+        prices[ticker] = weighted // total_qty
+    return prices
+
+
+def _ensure_capital_locked(
+    calendar: Any,
+    tracked_pos: Any,
+    entry_price_cents: int,
+) -> None:
+    if calendar.is_locked(tracked_pos.ticker):
+        return
+    until = tracked_pos.resolution_time
+    if until is None:
+        until = datetime.now(UTC) + timedelta(hours=2)
+    calendar.lock_capital(tracked_pos.ticker, entry_price_cents * tracked_pos.qty, until=until)
+
+
+async def _run_settlement_cycle(
+    *,
+    conn: Any,
+    broker: Any,
+    settings: Settings,
+    config: MainConfig,
+    state: SettlementState,
+    rest_list_markets: Callable[[Settings], list[dict[str, Any]] | Awaitable[list[dict[str, Any]]]],
+    fetch_live_results: Callable[[list[int]], Awaitable[list[Any]]],
+    fixture_map: dict[Any, Any] | None = None,
+) -> int:
+    from soccer_bot.adapters.soccer_feed import load_fixture_map
+    from soccer_bot.settlement.reconciler import persist_resolution
+    from soccer_bot.settlement.tracker import track_positions_from_broker
+
+    mapping = fixture_map if fixture_map is not None else load_fixture_map(config.settlement.fixture_map_path)
+
+    maybe_markets = rest_list_markets(settings)
+    markets = await maybe_markets if inspect.isawaitable(maybe_markets) else maybe_markets
+    soccer_markets = filter_soccer_markets(markets)
+
+    tracked = track_positions_from_broker(broker, soccer_markets, mapping)
+    open_tracked = [pos for pos in tracked if pos.ticker not in state.settled_tickers]
+    if not open_tracked:
+        return 0
+
+    fixture_ids = sorted(
+        {pos.fixture_id for pos in open_tracked if pos.fixture_id is not None}
+    )
+    if not fixture_ids:
+        return 0
+
+    live_results = await fetch_live_results(fixture_ids)
+    entry_prices = _entry_prices_for_broker(broker)
+    settled_count = 0
+
+    for result in live_results:
+        status = str(getattr(result, "status", "")).upper()
+        if status not in FINISHED_MATCH_STATUSES:
+            continue
+
+        home_goals = getattr(result, "home_goals", None)
+        away_goals = getattr(result, "away_goals", None)
+        fixture_id = getattr(result, "fixture_id", None)
+        if home_goals is None or away_goals is None or fixture_id is None:
+            continue
+
+        positions_for_fixture = [
+            pos
+            for pos in open_tracked
+            if pos.fixture_id == fixture_id
+            and pos.contract_type == "match_1x2"
+            and pos.ticker in entry_prices
+        ]
+        if not positions_for_fixture:
+            continue
+
+        for pos in positions_for_fixture:
+            _ensure_capital_locked(state.calendar, pos, entry_prices[pos.ticker])
+
+        fixture_results = {int(fixture_id): (int(home_goals), int(away_goals))}
+        results = state.reconciler.reconcile_all(
+            positions_for_fixture,
+            fixture_results,
+            entry_prices,
+        )
+        for resolution in results:
+            await persist_resolution(
+                conn,
+                resolution.ticker,
+                resolution.outcome,
+                resolution.settled_at.isoformat(),
+            )
+            state.settled_tickers.add(resolution.ticker)
+            settled_count += 1
+            logger.info(
+                "settlement_settled ticker=%s outcome=%s pnl_cents=%d",
+                resolution.ticker,
+                resolution.outcome,
+                resolution.pnl_cents,
+            )
+
+    return settled_count
+
+
+async def _settlement_loop(
+    *,
+    stop_event: asyncio.Event,
+    conn: Any,
+    settings: Settings,
+    config: MainConfig,
+    broker: Any,
+    state: SettlementState,
+    rest_list_markets: Callable[[Settings], list[dict[str, Any]] | Awaitable[list[dict[str, Any]]]],
+) -> None:
+    from soccer_bot.adapters.soccer_feed import ApiFootballClient
+
+    client = ApiFootballClient(
+        api_key=settings.api_football_key or "",
+        league_id=config.settlement.league_id,
+        season=config.settlement.season,
+        in_play_poll_seconds=int(config.settlement.poll_sec),
+        fixture_map_path=config.settlement.fixture_map_path,
+    )
+
+    async def _fetch(fixture_ids: list[int]) -> list[Any]:
+        return await client.fetch_live_results(fixture_ids)
+
+    while not stop_event.is_set():
+        try:
+            settled = await _run_settlement_cycle(
+                conn=conn,
+                broker=broker,
+                settings=settings,
+                config=config,
+                state=state,
+                rest_list_markets=rest_list_markets,
+                fetch_live_results=_fetch,
+            )
+            if settled:
+                logger.info("Settlement cycle settled %d position(s).", settled)
+        except Exception:
+            logger.exception("Settlement cycle failed.")
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=config.settlement.poll_sec)
         except asyncio.TimeoutError:
             continue
 

@@ -1,0 +1,5 @@
+# fixture_id: [kalshi tickers for that match]
+1234567:
+  - KXMATCH-USA-ENG-H
+  - KXMATCH-USA-ENG-D
+  - KXMATCH-USA-ENG-A

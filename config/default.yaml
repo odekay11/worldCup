@@ -44,3 +44,7 @@ soccer_feed:
 hibernate:
   auto_after: "2026-07-20"
   enabled: false
+
+settlement:
+  enabled: true
+  fixture_map_path: config/fixture_map.yaml
