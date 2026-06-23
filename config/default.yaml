@@ -27,6 +27,9 @@ strategies:
   arbitrage: true
   probability: false
 
+probability:
+  statsbomb_path: tests/fixtures/statsbomb_sample.json
+
 subscription:
   tier1_max_tickers: 50
   tier1_hours_before_kickoff: 24
@@ -48,3 +51,8 @@ hibernate:
 settlement:
   enabled: true
   fixture_map_path: config/fixture_map.yaml
+
+alerts:
+  enabled: false
+  webhook_url_env: ALERT_WEBHOOK_URL
+  feed_disconnect_sec: 300

@@ -67,6 +67,17 @@ def test_resolve_main_config_reads_snapshot_flush_sec() -> None:
     assert config.snapshot_flush_sec == 0.25
 
 
+def test_resolve_main_config_reads_probability_statsbomb_path() -> None:
+    config = resolve_main_config(
+        {
+            "probability": {
+                "statsbomb_path": "data/custom_statsbomb.json",
+            }
+        }
+    )
+    assert config.probability.statsbomb_path == Path("data/custom_statsbomb.json")
+
+
 @pytest.mark.asyncio
 async def test_run_assembles_main_components_without_live_network(tmp_path: Path) -> None:
     class _FakeWsClient:

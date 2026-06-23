@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     kalshi_env: str = "demo"
     api_football_key: str | None = None
     trading_mode: str = "paper"
+    max_live_notional_usd: float = 200.0
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -1,0 +1,21 @@
+[Unit]
+Description=Soccer Bot Kalshi trading loop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=soccerbot
+Group=soccerbot
+WorkingDirectory=/opt/soccer-bot
+EnvironmentFile=-/opt/soccer-bot/.env
+Environment=SOCCER_BOT_DB_PATH=/mnt/data/bot.db
+ExecStart=/opt/soccer-bot/.venv/bin/python -m soccer_bot.main --config config/default.yaml
+Restart=on-failure
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=soccer-bot
+
+[Install]
+WantedBy=multi-user.target

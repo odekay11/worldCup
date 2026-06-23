@@ -1,5 +1,8 @@
-# fixture_id: [kalshi tickers for that match]
+# fixture_id: home/away team names (StatsBomb) + Kalshi 1X2 tickers
 1234567:
-  - KXMATCH-USA-ENG-H
-  - KXMATCH-USA-ENG-D
-  - KXMATCH-USA-ENG-A
+  home_team: England
+  away_team: USA
+  tickers:
+    - KXMATCH-USA-ENG-H
+    - KXMATCH-USA-ENG-D
+    - KXMATCH-USA-ENG-A

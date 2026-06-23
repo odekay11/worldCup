@@ -26,6 +26,21 @@ class SoccerLiveResult:
     away_goals: int | None
 
 
+def _fixture_tickers_from_entry(entry: Any) -> list[str] | None:
+    if isinstance(entry, list):
+        tickers_raw = entry
+    elif isinstance(entry, dict):
+        nested = entry.get("tickers")
+        if isinstance(nested, list):
+            tickers_raw = nested
+        else:
+            return None
+    else:
+        return None
+    tickers = [str(ticker).strip() for ticker in tickers_raw if str(ticker).strip()]
+    return tickers or None
+
+
 def load_fixture_map(path: Path) -> dict[int, list[str]]:
     """Load fixture_id → Kalshi ticker list mapping from YAML."""
     if not path.exists():
@@ -36,20 +51,48 @@ def load_fixture_map(path: Path) -> dict[int, list[str]]:
         return {}
 
     mapping: dict[int, list[str]] = {}
-    for key, tickers_raw in raw.items():
+    for key, entry in raw.items():
         try:
             fixture_id = int(key)
         except (TypeError, ValueError):
             continue
-        if not isinstance(tickers_raw, list):
-            if isinstance(tickers_raw, dict):
-                tickers_raw = list(tickers_raw.values())
-            else:
-                continue
-        tickers = [str(ticker).strip() for ticker in tickers_raw if str(ticker).strip()]
+        tickers = _fixture_tickers_from_entry(entry)
         if tickers:
             mapping[fixture_id] = tickers
     return mapping
+
+
+def load_fixture_bindings(path: Path) -> dict[int, Any]:
+    """Load fixture_id → FixtureBinding from extended YAML schema."""
+    from soccer_bot.strategies.probability.adapter import binding_from_fixture_map
+
+    if not path.exists():
+        return {}
+
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        return {}
+
+    bindings: dict[int, Any] = {}
+    for key, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        home_team = entry.get("home_team")
+        away_team = entry.get("away_team")
+        tickers = _fixture_tickers_from_entry(entry)
+        if not home_team or not away_team or not tickers:
+            continue
+        try:
+            fixture_id = int(key)
+        except (TypeError, ValueError):
+            continue
+        bindings[fixture_id] = binding_from_fixture_map(
+            fixture_id,
+            tickers,
+            home_team=str(home_team),
+            away_team=str(away_team),
+        )
+    return bindings
 
 
 class ApiFootballClient:

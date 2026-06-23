@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -33,6 +33,8 @@ DEFAULT_MARKET_GRAPH_OVERRIDES_PATH = Path("config/market_graph.yaml")
 
 
 DEFAULT_FIXTURE_MAP_PATH = Path("config/fixture_map.yaml")
+DEFAULT_KILL_SWITCH_PATH = Path("data/kill_switch.trigger")
+DEFAULT_HIBERNATE_AUTO_AFTER = "2026-07-20"
 FINISHED_MATCH_STATUSES = frozenset({"FT", "AET", "PEN", "AWD", "WO"})
 
 
@@ -53,9 +55,21 @@ class SettlementState:
 
 
 @dataclass(frozen=True)
+class ProbabilityConfig:
+    statsbomb_path: Path = Path("tests/fixtures/statsbomb_sample.json")
+    fixture_map_path: Path = DEFAULT_FIXTURE_MAP_PATH
+
+
+@dataclass(frozen=True)
 class StrategyConfig:
     arbitrage: bool = True
     probability: bool = False
+
+
+@dataclass(frozen=True)
+class HibernateConfig:
+    enabled: bool = False
+    auto_after: str | None = DEFAULT_HIBERNATE_AUTO_AFTER
 
 
 @dataclass(frozen=True)
@@ -69,6 +83,7 @@ class MainConfig:
     market_graph_refresh_sec: float = DEFAULT_MARKET_GRAPH_REFRESH_SEC
     market_graph_overrides_path: Path = DEFAULT_MARKET_GRAPH_OVERRIDES_PATH
     strategies: StrategyConfig = StrategyConfig()
+    probability: ProbabilityConfig = ProbabilityConfig()
     default_order_mode: str = "maker"
     partial_basket_timeout_sec: float = 30.0
     taker_slippage_cap_cents: int = 5
@@ -100,12 +115,61 @@ def load_optional_yaml_config(config_path: str | Path | None) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
+def resolve_hibernate_config(yaml_config: dict[str, Any]) -> HibernateConfig:
+    hibernate = yaml_config.get("hibernate")
+    enabled = _bool_config(hibernate, "enabled", False)
+    auto_after = _str_config(hibernate, "auto_after") or DEFAULT_HIBERNATE_AUTO_AFTER
+    return HibernateConfig(enabled=enabled, auto_after=auto_after)
+
+
+def is_hibernate_active(config: HibernateConfig, *, now: datetime) -> bool:
+    if config.enabled:
+        return True
+    if not config.auto_after:
+        return False
+    try:
+        auto_after = date.fromisoformat(config.auto_after)
+    except ValueError:
+        logger.warning("Invalid hibernate.auto_after date: %s", config.auto_after)
+        return False
+    return now.date() >= auto_after
+
+
+def open_position_tickers(broker: Any) -> set[str]:
+    positions = getattr(broker, "_positions", {})
+    tickers: set[str] = set()
+    for ticker, position in positions.items():
+        if getattr(position, "qty", 0) != 0:
+            tickers.add(str(ticker))
+    return tickers
+
+
+def apply_kill_switch_trigger_file(kill_switch: Any, path: Path) -> str | None:
+    if not path.exists():
+        return None
+    if kill_switch.is_triggered:
+        return None
+    reason = path.read_text(encoding="utf-8").strip() or "operator"
+    kill_switch.trigger(reason)
+    return reason
+
+
+async def _notify_hibernate_entered(alert_service: Any | None, *, reason: str) -> None:
+    logger.info("hibernate_entered reason=%s", reason)
+    if alert_service is None:
+        return
+    notify = getattr(alert_service, "hibernate_entered", None)
+    if notify is not None:
+        await notify(reason=reason)
+
+
 def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
     subscription = yaml_config.get("subscription")
     paper = yaml_config.get("paper")
     persistence = yaml_config.get("persistence")
     market_graph = yaml_config.get("market_graph")
     strategies = yaml_config.get("strategies")
+    probability_yaml = yaml_config.get("probability")
     execution = yaml_config.get("execution")
     kill_switch = yaml_config.get("kill_switch")
     soccer_feed = yaml_config.get("soccer_feed")
@@ -137,6 +201,17 @@ def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
         arbitrage=_bool_config(strategies, "arbitrage", True),
         probability=_bool_config(strategies, "probability", False),
     )
+    probability_config = ProbabilityConfig(
+        statsbomb_path=Path(
+            _str_config(probability_yaml, "statsbomb_path")
+            or "tests/fixtures/statsbomb_sample.json"
+        ),
+        fixture_map_path=Path(
+            _str_config(probability_yaml, "fixture_map_path")
+            or _str_config(settlement_yaml, "fixture_map_path")
+            or str(DEFAULT_FIXTURE_MAP_PATH)
+        ),
+    )
     default_order_mode = _str_config(execution, "default_order_mode") or "maker"
     partial_basket_timeout_sec = _float_config(paper, "partial_basket_timeout_sec", 30.0)
     taker_slippage_cap_cents = _int_config(kill_switch, "max_unwind_slippage_cents", 5)
@@ -160,6 +235,7 @@ def resolve_main_config(yaml_config: dict[str, Any]) -> MainConfig:
         market_graph_refresh_sec=market_graph_refresh_sec,
         market_graph_overrides_path=overrides_path,
         strategies=strategy_config,
+        probability=probability_config,
         default_order_mode=default_order_mode,
         partial_basket_timeout_sec=partial_basket_timeout_sec,
         taker_slippage_cap_cents=taker_slippage_cap_cents,
@@ -212,30 +288,84 @@ async def run(
     market_graph_holder: MarketGraphHolder | None = None,
     load_market_graph_fn: Callable[..., MarketGraph] = load_market_graph,
     market_graph_overrides_path: Path | None = None,
+    kill_switch_path: Path | None = None,
 ) -> int:
     settings_obj = settings or Settings()
     yaml_config = load_optional_yaml_config(config_path)
     main_config = resolve_main_config(yaml_config)
+    hibernate_config = resolve_hibernate_config(yaml_config)
+    now = now_provider()
+    hibernate_active = is_hibernate_active(hibernate_config, now=now)
+
+    alert_service: Any | None = None
+    try:
+        from soccer_bot.alerts import AlertService
+
+        alert_service = AlertService.from_dict(yaml_config.get("alerts"))
+    except Exception:
+        logger.info("AlertService unavailable; continuing without alerts.")
+
+    kill_switch: Any | None = None
+    try:
+        from soccer_bot.risk.kill_switch import KillSwitch, KillSwitchConfig
+
+        kill_switch_yaml = yaml_config.get("kill_switch")
+        kill_switch = KillSwitch(
+            KillSwitchConfig(
+                flatten_on_trigger=_bool_config(kill_switch_yaml, "flatten_on_trigger", True),
+                max_unwind_slippage_cents=_int_config(
+                    kill_switch_yaml,
+                    "max_unwind_slippage_cents",
+                    main_config.taker_slippage_cap_cents,
+                ),
+                hold_if_slippage_exceeded=_bool_config(
+                    kill_switch_yaml,
+                    "hold_if_slippage_exceeded",
+                    True,
+                ),
+            )
+        )
+    except Exception:
+        logger.info("KillSwitch unavailable; continuing without kill switch.")
+
+    trigger_path = kill_switch_path or DEFAULT_KILL_SWITCH_PATH
+    if kill_switch is not None:
+        trigger_reason = apply_kill_switch_trigger_file(kill_switch, trigger_path)
+        if trigger_reason and alert_service is not None:
+            await alert_service.kill_switch_triggered(trigger_reason, source="trigger_file")
 
     conn = await init_db(main_config.db_path)
     store = OrderBookStore()
     ws_client = ws_client_factory(settings_obj, store)
 
-    tier1_tickers = await discover_tier1_tickers(
-        settings_obj,
-        main_config,
-        rest_list_markets=rest_list_markets,
-        now_provider=now_provider,
-    )
-    if not tier1_tickers:
-        logger.warning("No tier1 tickers discovered; continuing without subscriptions.")
+    execution = _wire_execution_engine(settings_obj, main_config, store)
+
+    monitor_tickers: list[str]
+    if hibernate_active:
+        position_tickers = sorted(open_position_tickers(execution.broker)) if execution.broker else []
+        monitor_tickers = position_tickers
+        await _notify_hibernate_entered(
+            alert_service,
+            reason="enabled" if hibernate_config.enabled else f"auto_after:{hibernate_config.auto_after}",
+        )
+        logger.info(
+            "Hibernate mode active; monitoring %d open position ticker(s).",
+            len(monitor_tickers),
+        )
+    else:
+        monitor_tickers = await discover_tier1_tickers(
+            settings_obj,
+            main_config,
+            rest_list_markets=rest_list_markets,
+            now_provider=now_provider,
+        )
+        if not monitor_tickers:
+            logger.warning("No tier1 tickers discovered; continuing without subscriptions.")
 
     await ws_client.connect()
-    if tier1_tickers:
-        await ws_client.subscribe_orderbook(tier1_tickers)
-        logger.info("Subscribed to %d tier1 tickers.", len(tier1_tickers))
-
-    execution = _wire_execution_engine(settings_obj, main_config, store)
+    if monitor_tickers:
+        await ws_client.subscribe_orderbook(monitor_tickers)
+        logger.info("Subscribed to %d ticker(s).", len(monitor_tickers))
 
     graph_holder = market_graph_holder or MarketGraphHolder()
     graph_overrides_path = market_graph_overrides_path or main_config.market_graph_overrides_path
@@ -247,7 +377,15 @@ async def run(
             stop_event,
             store=store,
             broker=execution.broker,
-            tickers=tier1_tickers,
+            tickers=monitor_tickers,
+            alert_service=alert_service,
+            kill_switch=kill_switch,
+            kill_switch_path=trigger_path,
+            on_kill_switch_triggered=(
+                (lambda reason: alert_service.kill_switch_triggered(reason, source="trigger_file"))
+                if alert_service is not None
+                else None
+            ),
         )
     )
     snapshot_task = asyncio.create_task(
@@ -255,7 +393,7 @@ async def run(
             stop_event=stop_event,
             conn=conn,
             store=store,
-            tickers=tier1_tickers,
+            tickers=monitor_tickers,
             interval_sec=main_config.snapshot_flush_sec,
         )
     )
@@ -263,33 +401,58 @@ async def run(
         _top_of_book_log_loop(
             stop_event=stop_event,
             store=store,
-            tickers=tier1_tickers,
+            tickers=monitor_tickers,
             interval_sec=main_config.top_of_book_log_sec,
         )
     )
-    market_graph_task = asyncio.create_task(
-        _market_graph_refresh_loop(
-            stop_event=stop_event,
-            settings=settings_obj,
-            holder=graph_holder,
-            rest_list_markets=rest_list_markets,
-            load_market_graph_fn=load_market_graph_fn,
-            overrides_path=graph_overrides_path,
-            interval_sec=main_config.market_graph_refresh_sec,
+    market_graph_task: asyncio.Task[None] | None = None
+    if not hibernate_active:
+        market_graph_task = asyncio.create_task(
+            _market_graph_refresh_loop(
+                stop_event=stop_event,
+                settings=settings_obj,
+                holder=graph_holder,
+                rest_list_markets=rest_list_markets,
+                load_market_graph_fn=load_market_graph_fn,
+                overrides_path=graph_overrides_path,
+                interval_sec=main_config.market_graph_refresh_sec,
+            )
         )
-    )
     arbitrage_task: asyncio.Task[None] | None = None
-    if main_config.strategies.arbitrage and not main_config.strategies.probability:
+    if (
+        not hibernate_active
+        and main_config.strategies.arbitrage
+        and not main_config.strategies.probability
+    ):
         arbitrage_task = asyncio.create_task(
             _arbitrage_scan_loop(
                 stop_event=stop_event,
                 conn=conn,
                 store=store,
-                tickers=tier1_tickers,
+                tickers=monitor_tickers,
                 graph_holder=graph_holder,
                 config=main_config,
                 execution=execution,
             )
+        )
+
+    probability_task: asyncio.Task[None] | None = None
+    if not hibernate_active and main_config.strategies.probability:
+        probability_task = asyncio.create_task(
+            _probability_scan_loop(
+                stop_event=stop_event,
+                conn=conn,
+                store=store,
+                tickers=monitor_tickers,
+                config=main_config,
+                execution=execution,
+                yaml_config=yaml_config,
+            )
+        )
+        logger.info(
+            "Probability scan loop enabled (statsbomb=%s, fixture_map=%s).",
+            main_config.probability.statsbomb_path,
+            main_config.probability.fixture_map_path,
         )
 
     settlement_task: asyncio.Task[None] | None = None
@@ -330,9 +493,13 @@ async def run(
         logger.info("Received cancellation; shutting down.")
     finally:
         stop_event.set()
-        tasks = [recv_task, snapshot_task, log_task, market_graph_task]
+        tasks = [recv_task, snapshot_task, log_task]
+        if market_graph_task is not None:
+            tasks.append(market_graph_task)
         if arbitrage_task is not None:
             tasks.append(arbitrage_task)
+        if probability_task is not None:
+            tasks.append(probability_task)
         if settlement_task is not None:
             tasks.append(settlement_task)
         for task in tasks:
@@ -397,12 +564,26 @@ async def _recv_loop(
     store: OrderBookStore,
     broker: Any | None = None,
     tickers: list[str] | None = None,
+    alert_service: Any | None = None,
+    kill_switch: Any | None = None,
+    kill_switch_path: Path | None = None,
+    on_kill_switch_triggered: Callable[[str], Awaitable[Any] | Any] | None = None,
 ) -> None:
     while not stop_event.is_set():
+        if kill_switch is not None and kill_switch_path is not None:
+            trigger_reason = apply_kill_switch_trigger_file(kill_switch, kill_switch_path)
+            if trigger_reason and on_kill_switch_triggered is not None:
+                maybe_awaitable = on_kill_switch_triggered(trigger_reason)
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
+
         try:
             await ws_client.recv_one(timeout=10.0)
+            if alert_service is not None:
+                alert_service.record_feed_success()
         except asyncio.TimeoutError:
-            pass
+            if alert_service is not None:
+                await alert_service.check_feed_disconnect("kalshi-ws")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -576,6 +757,45 @@ def sync_paper_broker_tickers(
         except KeyError:
             continue
         sync_paper_broker_from_book(broker, book)
+
+
+async def _probability_scan_loop(
+    *,
+    stop_event: asyncio.Event,
+    conn: Any,
+    store: OrderBookStore,
+    tickers: list[str],
+    config: MainConfig,
+    execution: ExecutionComponents,
+    yaml_config: dict[str, Any] | None = None,
+) -> None:
+    from soccer_bot.risk.manager import RiskConfig
+    from soccer_bot.strategies.probability.orchestrator import (
+        ProbabilityRuntimeConfig,
+        probability_scan_loop,
+    )
+
+    risk_yaml = (yaml_config or {}).get("risk")
+    risk_config = RiskConfig(
+        starting_capital_usd=_float_config(risk_yaml, "starting_capital_usd", 2000.0),
+        max_single_market_usd=_float_config(risk_yaml, "max_single_market_usd", 100.0),
+        kelly_fraction=_float_config(risk_yaml, "kelly_fraction", 0.25),
+    )
+    runtime = ProbabilityRuntimeConfig(
+        statsbomb_path=config.probability.statsbomb_path,
+        fixture_map_path=config.probability.fixture_map_path,
+        scan_interval_sec=config.top_of_book_log_sec,
+        risk=risk_config,
+    )
+    await probability_scan_loop(
+        stop_event=stop_event,
+        conn=conn,
+        store=store,
+        tickers=tickers,
+        config=runtime,
+        execution_engine=execution.engine,
+        broker=execution.broker,
+    )
 
 
 async def _arbitrage_scan_loop(
