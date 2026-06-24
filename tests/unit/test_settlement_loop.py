@@ -107,3 +107,44 @@ async def test_init_settlement_state_loads_existing_resolutions(tmp_path) -> Non
     await conn.close()
 
     assert "KXMATCH-OLD" in state.settled_tickers
+
+
+@pytest.mark.asyncio
+async def test_run_settlement_cycle_skips_api_when_no_open_positions(tmp_path) -> None:
+    conn = await init_db(tmp_path / "bot.db")
+    broker = PaperBroker(fill_model="touch_cross")
+    calendar = CapitalCalendar()
+    state = SettlementState(
+        settled_tickers=set(),
+        calendar=calendar,
+        reconciler=SettlementReconciler(calendar=calendar),
+    )
+    config = MainConfig()
+    settings = Settings.model_construct(
+        kalshi_api_key_id="key",
+        kalshi_private_key_path="key.pem",
+    )
+    called = False
+
+    async def _mock_rest(_settings: Settings) -> list[dict[str, object]]:
+        nonlocal called
+        called = True
+        return []
+
+    settled = await _run_settlement_cycle(
+        conn=conn,
+        broker=broker,
+        settings=settings,
+        config=config,
+        state=state,
+        rest_list_markets=_mock_rest,
+        fetch_live_results=_mock_live_unused,
+    )
+    await conn.close()
+
+    assert settled == 0
+    assert called is False
+
+
+async def _mock_live_unused(_fixture_ids: list[int]) -> list[SoccerLiveResult]:
+    raise AssertionError("fetch_live_results should not be called")

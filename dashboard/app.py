@@ -202,13 +202,17 @@ def capital_timeline(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             f.filled_at,
             SUM(f.qty * f.price_cents) AS fill_cost_cents
         FROM fills AS f
+        WHERE f.filled_at IS NOT NULL
+        GROUP BY f.filled_at
         ORDER BY f.filled_at
         """
     )
     cumulative_cents = 0
     timeline: list[dict[str, Any]] = []
     for filled_at, fill_cost_cents in cursor.fetchall():
-        cumulative_cents += int(fill_cost_cents)
+        if filled_at is None:
+            continue
+        cumulative_cents += int(fill_cost_cents or 0)
         timeline.append(
             {
                 "filled_at": str(filled_at),

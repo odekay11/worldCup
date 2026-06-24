@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import yaml
+import httpx
 
 from soccer_bot.adapters.kalshi_rest import list_open_markets
 from soccer_bot.adapters.kalshi_ws import KalshiWsClient
@@ -36,6 +37,7 @@ DEFAULT_FIXTURE_MAP_PATH = Path("config/fixture_map.yaml")
 DEFAULT_KILL_SWITCH_PATH = Path("data/kill_switch.trigger")
 DEFAULT_HIBERNATE_AUTO_AFTER = "2026-07-20"
 FINISHED_MATCH_STATUSES = frozenset({"FT", "AET", "PEN", "AWD", "WO"})
+_TRANSIENT_NETWORK_ERRORS = (httpx.ConnectError, httpx.TimeoutException, OSError)
 
 
 @dataclass(frozen=True)
@@ -539,6 +541,7 @@ async def run(
                 tickers=monitor_tickers,
                 config=main_config,
                 execution=execution,
+                settings=settings_obj,
                 yaml_config=yaml_config,
                 risk_manager=risk_manager,
                 kill_switch=kill_switch,
@@ -650,6 +653,8 @@ async def _refresh_market_graph(
             len(holder.graph.implication_edges),
             len(soccer_markets),
         )
+    except _TRANSIENT_NETWORK_ERRORS as exc:
+        logger.warning("Failed to refresh market graph (network): %s", exc)
     except Exception:
         logger.exception("Failed to refresh market graph.")
 
@@ -881,10 +886,12 @@ async def _probability_scan_loop(
     tickers: list[str],
     config: MainConfig,
     execution: ExecutionComponents,
+    settings: Settings | None = None,
     yaml_config: dict[str, Any] | None = None,
     risk_manager: Any | None = None,
     kill_switch: Any | None = None,
 ) -> None:
+    from soccer_bot.adapters.soccer_feed import ApiFootballClient
     from soccer_bot.strategies.probability.orchestrator import (
         ProbabilityRuntimeConfig,
         probability_scan_loop,
@@ -897,6 +904,14 @@ async def _probability_scan_loop(
         scan_interval_sec=config.probability.scan_interval_sec,
         risk=risk_config,
     )
+    soccer_client: ApiFootballClient | None = None
+    if settings is not None and settings.api_football_key:
+        soccer_client = ApiFootballClient(
+            api_key=settings.api_football_key,
+            league_id=config.settlement.league_id,
+            season=config.settlement.season,
+            fixture_map_path=config.probability.fixture_map_path,
+        )
     await probability_scan_loop(
         stop_event=stop_event,
         conn=conn,
@@ -907,6 +922,7 @@ async def _probability_scan_loop(
         broker=execution.broker,
         risk_manager=risk_manager,
         kill_switch=kill_switch,
+        soccer_client=soccer_client,
     )
 
 
@@ -1046,6 +1062,11 @@ async def _load_settled_tickers(conn: Any) -> set[str]:
     return {str(row[0]) for row in rows}
 
 
+def _broker_has_open_positions(broker: Any) -> bool:
+    positions = getattr(broker, "_positions", {})
+    return any(getattr(position, "qty", 0) != 0 for position in positions.values())
+
+
 def _entry_prices_for_broker(broker: Any) -> dict[str, int]:
     prices: dict[str, int] = {}
     orders_by_ticker = getattr(broker, "_orders_by_ticker", {})
@@ -1101,6 +1122,9 @@ async def _run_settlement_cycle(
     from soccer_bot.settlement.tracker import track_positions_from_broker
 
     mapping = fixture_map if fixture_map is not None else load_fixture_map(config.settlement.fixture_map_path)
+
+    if not _broker_has_open_positions(broker):
+        return 0
 
     maybe_markets = rest_list_markets(settings)
     markets = await maybe_markets if inspect.isawaitable(maybe_markets) else maybe_markets
@@ -1206,6 +1230,8 @@ async def _settlement_loop(
             )
             if settled:
                 logger.info("Settlement cycle settled %d position(s).", settled)
+        except _TRANSIENT_NETWORK_ERRORS as exc:
+            logger.warning("Settlement cycle skipped (network): %s", exc)
         except Exception:
             logger.exception("Settlement cycle failed.")
 

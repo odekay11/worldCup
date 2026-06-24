@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from soccer_bot.adapters.statsbomb_loader import load_xg_priors, seed_elo_ratings
-from soccer_bot.adapters.soccer_feed import load_fixture_bindings
+from soccer_bot.adapters.soccer_feed import ApiFootballClient, load_fixture_bindings
 from soccer_bot.market_data.orderbook import OrderBookStore
 from soccer_bot.persistence.writers import insert_decision
 from soccer_bot.risk.manager import RiskConfig, RiskDecision, RiskManager, TradeIntent
@@ -18,7 +18,11 @@ from soccer_bot.strategies.probability.adapter import (
     FixtureBinding,
     FixtureBoundMatchResultModel,
 )
-from soccer_bot.strategies.probability.match_result import MatchResultModel
+from soccer_bot.strategies.probability.match_result import (
+    MatchResultModel,
+    form_adjustment_from_standings,
+    parse_standings_form,
+)
 from soccer_bot.strategies.probability.recorder import FairValueRecorder
 
 logger = logging.getLogger(__name__)
@@ -47,11 +51,17 @@ def build_probability_components(
     config: ProbabilityRuntimeConfig,
     *,
     now_provider: Callable[[], datetime] | None = None,
+    form_adjustments: Mapping[str, float] | None = None,
 ) -> ProbabilityComponents:
-    del conn  # reserved for future form-adjustment fetches
+    del conn  # reserved for future DB-backed form snapshots
     bindings = load_fixture_bindings(config.fixture_map_path)
     ticker_to_fixture = _ticker_to_fixture_map(bindings)
-    model = _build_model(config.statsbomb_path, bindings, now_provider=now_provider)
+    model = _build_model(
+        config.statsbomb_path,
+        bindings,
+        now_provider=now_provider,
+        form_adjustments=form_adjustments,
+    )
     return ProbabilityComponents(
         model=model,
         bindings=bindings,
@@ -59,11 +69,26 @@ def build_probability_components(
     )
 
 
+async def load_form_adjustments_from_client(
+    client: ApiFootballClient | None,
+) -> dict[str, float]:
+    if client is None or not client.api_key:
+        return {}
+    try:
+        raw = await client.fetch_standings()
+        form = parse_standings_form(raw)
+        return form_adjustment_from_standings(form)
+    except Exception:
+        logger.warning("Failed to load API-Football form adjustments.", exc_info=True)
+        return {}
+
+
 def _build_model(
     statsbomb_path: Path,
     bindings: Mapping[int, FixtureBinding],
     *,
     now_provider: Callable[[], datetime] | None = None,
+    form_adjustments: Mapping[str, float] | None = None,
 ) -> FixtureBoundMatchResultModel | None:
     if not bindings:
         logger.warning("No fixture bindings loaded; probability model unavailable.")
@@ -81,6 +106,7 @@ def _build_model(
     return FixtureBoundMatchResultModel(
         base_model,
         bindings,
+        form_adjustments=form_adjustments,
         now_provider=now_provider,
     )
 
@@ -123,10 +149,17 @@ async def probability_scan_loop(
     broker: Any | None = None,
     risk_manager: RiskManager | None = None,
     kill_switch: Any | None = None,
+    soccer_client: ApiFootballClient | None = None,
     now_provider: Callable[[], datetime] | None = None,
 ) -> None:
     now = now_provider or (lambda: datetime.now(UTC))
-    components = build_probability_components(conn, config, now_provider=now)
+    form_adjustments = await load_form_adjustments_from_client(soccer_client)
+    components = build_probability_components(
+        conn,
+        config,
+        now_provider=now,
+        form_adjustments=form_adjustments,
+    )
     recorder = FairValueRecorder(conn, now_provider=now)
     manager = risk_manager or RiskManager(config.risk)
 
@@ -146,6 +179,15 @@ async def probability_scan_loop(
             except asyncio.CancelledError:
                 raise
             continue
+
+        if soccer_client is not None:
+            form_adjustments = await load_form_adjustments_from_client(soccer_client)
+            components = build_probability_components(
+                conn,
+                config,
+                now_provider=now,
+                form_adjustments=form_adjustments,
+            )
 
         await run_probability_scan_once(
             conn=conn,

@@ -27,8 +27,6 @@ class OrderBookStore:
         ticker = str(msg["ticker"])
         book = self._books[ticker]
         next_seq = int(msg["seq"])
-        if next_seq != book.seq + 1:
-            raise SeqGapError(f"Expected seq {book.seq + 1}, got {next_seq}")
 
         updated_yes = self._apply_side_updates(book.yes_bids, msg.get("yes", []))
         updated_no = self._apply_side_updates(book.no_bids, msg.get("no", []))

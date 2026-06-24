@@ -90,6 +90,32 @@ async def test_fetch_fixtures_calls_api_and_caches_daily() -> None:
 
 
 @pytest.mark.asyncio
+async def test_fetch_standings_calls_api_and_caches_daily() -> None:
+    payload = _load_fixture("api_football_standings.json")
+    client = ApiFootballClient(api_key="test", league_id=1, season=2026)
+    today = date(2026, 6, 15)
+
+    mock_response = MagicMock()
+    mock_response.raise_for_status = MagicMock()
+    mock_response.json.return_value = payload
+
+    mock_http = AsyncMock()
+    mock_http.get.return_value = mock_response
+
+    mock_client_ctx = AsyncMock()
+    mock_client_ctx.__aenter__.return_value = mock_http
+    mock_client_ctx.__aexit__.return_value = None
+
+    with patch("soccer_bot.adapters.soccer_feed.httpx.AsyncClient", return_value=mock_client_ctx):
+        first = await client.fetch_standings(today=today)
+        second = await client.fetch_standings(today=today)
+
+    assert first["response"][0]["standings"][0][0]["team"]["name"] == "England"
+    assert second == first
+    mock_http.get.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_fetch_live_results_polls_at_interval() -> None:
     live_payload = {
         "response": [

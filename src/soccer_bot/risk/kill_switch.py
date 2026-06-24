@@ -82,5 +82,6 @@ class KillSwitch:
             unwind_legs,
             broker,
             slippage_cap_cents=self._config.max_unwind_slippage_cents,
+            hold_if_slippage_exceeded=self._config.hold_if_slippage_exceeded,
             on_alert=on_alert,
         )

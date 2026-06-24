@@ -99,3 +99,77 @@ async def test_recv_normalizes_envelope_and_applies_snapshot_then_delta_to_store
     assert book.seq == 101
     assert book.yes_bids[0].price_cents == 47
     assert book.yes_bids[0].size == 8
+
+
+@pytest.mark.asyncio
+async def test_recv_applies_deltas_across_multiple_markets_on_shared_sid_seq() -> None:
+    """Kalshi increments seq once per subscription, not per market ticker."""
+    messages = [
+        json.dumps({"type": "subscribed", "msg": {"sid": 77}}),
+        json.dumps(
+            {
+                "type": "orderbook_snapshot",
+                "sid": 77,
+                "seq": 1,
+                "msg": {
+                    "market_ticker": "KXWCGAME-A",
+                    "yes_dollars_fp": [["0.66", "10.00"]],
+                    "no_dollars_fp": [["0.31", "6.00"]],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "orderbook_snapshot",
+                "sid": 77,
+                "seq": 2,
+                "msg": {
+                    "market_ticker": "KXWCGAME-B",
+                    "yes_dollars_fp": [["0.16", "10.00"]],
+                    "no_dollars_fp": [["0.84", "6.00"]],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "orderbook_delta",
+                "sid": 77,
+                "seq": 3,
+                "msg": {
+                    "market_ticker": "KXWCGAME-A",
+                    "side": "yes",
+                    "price_dollars": "0.66",
+                    "delta_fp": "2.00",
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "orderbook_delta",
+                "sid": 77,
+                "seq": 4,
+                "msg": {
+                    "market_ticker": "KXWCGAME-B",
+                    "side": "yes",
+                    "price_dollars": "0.16",
+                    "delta_fp": "1.00",
+                },
+            }
+        ),
+    ]
+    store = OrderBookStore()
+    client = KalshiWsClient(_settings(), store=store)
+    client._ws = _FakeWebSocket(messages)
+
+    await client.recv_one(timeout=1)
+    await client.recv_one(timeout=1)
+    await client.recv_one(timeout=1)
+    await client.recv_one(timeout=1)
+    await client.recv_one(timeout=1)
+
+    book_a = store.get("KXWCGAME-A")
+    book_b = store.get("KXWCGAME-B")
+    assert book_a.seq == 3
+    assert book_a.yes_bids[0].size == 12
+    assert book_b.seq == 4
+    assert book_b.yes_bids[0].size == 11

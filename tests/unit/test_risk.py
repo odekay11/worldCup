@@ -236,6 +236,26 @@ class TestKillSwitch:
         assert alerts
 
     @pytest.mark.asyncio
+    async def test_flatten_forces_unwind_when_hold_disabled(self) -> None:
+        broker = PaperBroker(fill_model="touch_cross")
+        broker.on_book_update("POS-A", yes_ask=40, no_ask=66, no_size_at_price=100)
+        await broker.place_limit("POS-A", side="yes", price_cents=45, qty=10)
+
+        kill_switch = KillSwitch(
+            KillSwitchConfig(
+                max_unwind_slippage_cents=5,
+                hold_if_slippage_exceeded=False,
+            )
+        )
+        kill_switch.trigger("halt")
+        result = await kill_switch.flatten(
+            [OpenPosition("POS-A", "yes", 10, 45)],
+            broker,
+        )
+        assert result.action == "unwound"
+        assert broker.position("POS-A").qty == 0
+
+    @pytest.mark.asyncio
     async def test_flatten_skipped_when_disabled(self) -> None:
         broker = PaperBroker(fill_model="touch_cross")
         kill_switch = KillSwitch(KillSwitchConfig(flatten_on_trigger=False))

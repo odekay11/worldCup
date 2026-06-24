@@ -18,6 +18,19 @@ def test_filter_soccer_open_markets() -> None:
     assert [m["ticker"] for m in result] == ["KXMATCH-USA-ENG-26"]
 
 
+def test_filter_soccer_includes_kxwcgame_markets() -> None:
+    markets = [
+        {
+            "ticker": "KXWCGAME-26JUN23PANCRO-CRO",
+            "event_ticker": "KXWCGAME-26JUN23PANCRO",
+            "status": "open",
+        },
+        {"ticker": "KXNBA-FINALS", "event_ticker": "KXNBA", "status": "open"},
+    ]
+    result = filter_soccer_markets(markets)
+    assert [m["ticker"] for m in result] == ["KXWCGAME-26JUN23PANCRO-CRO"]
+
+
 def test_infer_contract_type_match_1x2_and_group_winner() -> None:
     match_market = {
         "ticker": "KXMATCH-USA-ENG-H",
@@ -32,6 +45,15 @@ def test_infer_contract_type_match_1x2_and_group_winner() -> None:
 
     assert infer_contract_type(match_market) == "match_1x2"
     assert infer_contract_type(group_market) == "group_winner"
+
+
+def test_infer_contract_type_kxwcgame_match() -> None:
+    market = {
+        "ticker": "KXWCGAME-26JUN23PANCRO-CRO",
+        "event_ticker": "KXWCGAME-26JUN23PANCRO",
+        "title": "Croatia to win",
+    }
+    assert infer_contract_type(market) == "match_1x2"
 
 
 def test_tiered_subscription_assigns_tiers() -> None:

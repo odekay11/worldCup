@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-SOCCER_EVENT_PREFIXES = ("KXWC26", "KXWC", "KXMATCH", "KXWCMATCH", "KXGROUP", "KXWCGRP")
+SOCCER_EVENT_PREFIXES = ("KXWC26", "KXWC", "KXMATCH", "KXWCMATCH", "KXWCGAME", "KXGROUP", "KXWCGRP")
 
 _STAGE_HINTS = (
     "advance",
@@ -60,6 +60,9 @@ def infer_contract_type(market: dict[str, Any]) -> str:
         "champion" in title or "winner" in title or "outright" in title or "WINNER" in ticker or "CHAMP" in ticker
     ):
         return "tournament_winner"
+
+    if event_ticker.startswith("KXWCGAME"):
+        return "match_1x2"
 
     if _is_1x2_ticker(ticker) or ("draw" in title and "win" in title):
         return "match_1x2"

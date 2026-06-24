@@ -37,6 +37,7 @@ async def unwind_partial_basket(
     broker: PaperBroker,
     *,
     slippage_cap_cents: int,
+    hold_if_slippage_exceeded: bool = True,
     on_alert: Callable[[str], None] | None = None,
 ) -> UnwindResult:
     legs_unwound: list[str] = []
@@ -45,7 +46,10 @@ async def unwind_partial_basket(
 
     for leg in filled_legs:
         flatten_side = _flatten_side(leg.side)
-        max_price = _max_taker_price_cents(leg.side, leg.price_cents, slippage_cap_cents)
+        if hold_if_slippage_exceeded:
+            max_price = _max_taker_price_cents(leg.side, leg.price_cents, slippage_cap_cents)
+        else:
+            max_price = 99
         unwind_order = await broker.place_taker(
             leg.ticker,
             side=flatten_side,

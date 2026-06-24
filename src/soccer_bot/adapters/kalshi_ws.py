@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Any
 
 from soccer_bot.config import Settings
 from soccer_bot.market_data.orderbook import OrderBookStore
+
+logger = logging.getLogger(__name__)
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
@@ -38,6 +41,7 @@ class KalshiWsClient:
         self._subscription_sid: int | None = None
         self._command_id = 0
         self._closed = False
+        self._last_seq_by_sid: dict[int, int] = {}
 
     async def connect(self) -> None:
         self._closed = False
@@ -77,7 +81,10 @@ class KalshiWsClient:
         msg_type = message["type"]
 
         if self._store is not None and msg_type in {"orderbook_snapshot", "orderbook_delta"}:
-            self._apply_store_message(message)
+            if self._should_apply_orderbook_message(message):
+                self._apply_store_message(message)
+            else:
+                await self._recover_orderbook_after_seq_gap(message)
 
         return message
 
@@ -109,6 +116,7 @@ class KalshiWsClient:
             self._ws = None
 
         self._subscription_sid = None
+        self._last_seq_by_sid.clear()
         delay = 0.5
         for _ in range(5):
             try:
@@ -209,6 +217,41 @@ class KalshiWsClient:
             return
 
         self._subscription_sid = int(sid)
+
+    def _should_apply_orderbook_message(self, message: dict[str, Any]) -> bool:
+        """Kalshi orderbook seq is per subscription sid, not per market ticker."""
+        sid_raw = message.get("sid")
+        seq_raw = message.get("seq")
+        if sid_raw is None or seq_raw is None:
+            return True
+
+        sid = int(sid_raw)
+        seq = int(seq_raw)
+        previous = self._last_seq_by_sid.get(sid)
+        if previous is None:
+            self._last_seq_by_sid[sid] = seq
+            return True
+        if seq == previous + 1:
+            self._last_seq_by_sid[sid] = seq
+            return True
+        if seq <= previous:
+            return False
+        return False
+
+    async def _recover_orderbook_after_seq_gap(self, message: dict[str, Any]) -> None:
+        sid = message.get("sid")
+        seq = message.get("seq")
+        previous = self._last_seq_by_sid.get(int(sid)) if sid is not None else None
+        logger.warning(
+            "Orderbook sequence gap on sid=%s: expected %s, got %s; requesting snapshots.",
+            sid,
+            (previous + 1) if previous is not None else "?",
+            seq,
+        )
+        if self._subscription_sid is not None and self._subscribed_tickers:
+            await self._request_snapshots(sorted(self._subscribed_tickers))
+        if sid is not None:
+            self._last_seq_by_sid.pop(int(sid), None)
 
     def _apply_store_message(self, message: dict[str, Any]) -> None:
         msg_type = message.get("type")

@@ -1,0 +1,25 @@
+{
+  "response": [
+    {
+      "league": {
+        "id": 1,
+        "name": "World Cup",
+        "season": 2026
+      },
+      "standings": [
+        [
+          {
+            "team": {"name": "England"},
+            "points": 6,
+            "all": {"played": 2}
+          },
+          {
+            "team": {"name": "USA"},
+            "points": 1,
+            "all": {"played": 2}
+          }
+        ]
+      ]
+    }
+  ]
+}

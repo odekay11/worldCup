@@ -121,6 +121,8 @@ class ApiFootballClient:
 
         self._fixtures_cache: list[SoccerFixture] | None = None
         self._fixtures_cache_date: date | None = None
+        self._standings_cache: dict[str, Any] | None = None
+        self._standings_cache_date: date | None = None
         self._live_cache: dict[int, SoccerLiveResult] = {}
         self._last_live_poll_monotonic: float | None = None
         self._fixture_map: dict[int, list[str]] | None = None
@@ -177,6 +179,29 @@ class ApiFootballClient:
         if self._fixture_map is None:
             self._fixture_map = load_fixture_map(self.fixture_map_path)
         return list(self._fixture_map.get(fixture_id, []))
+
+    async def fetch_standings(
+        self,
+        *,
+        today: date | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch league standings for the season; cache results for the calendar day."""
+        cache_date = today or date.today()
+        if (
+            not force_refresh
+            and self._standings_cache is not None
+            and self._standings_cache_date == cache_date
+        ):
+            return dict(self._standings_cache)
+
+        payload = await self._get(
+            "/standings",
+            params={"league": self.league_id, "season": self.season},
+        )
+        self._standings_cache = payload
+        self._standings_cache_date = cache_date
+        return dict(payload)
 
     async def fetch_fixtures(self, *, today: date | None = None, force_refresh: bool = False) -> list[SoccerFixture]:
         """Fetch league fixtures for the season; cache results for the calendar day."""

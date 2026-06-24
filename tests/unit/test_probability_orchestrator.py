@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from soccer_bot.adapters.soccer_feed import load_fixture_bindings, load_fixture_map
+from soccer_bot.adapters.soccer_feed import ApiFootballClient, load_fixture_bindings, load_fixture_map
 from soccer_bot.execution.engine import ExecutionEngine
 from soccer_bot.execution.paper_broker import PaperBroker
 from soccer_bot.market_data.orderbook import OrderBookStore
@@ -15,6 +16,7 @@ from soccer_bot.risk.manager import RiskConfig, RiskManager
 from soccer_bot.strategies.probability.orchestrator import (
     ProbabilityRuntimeConfig,
     build_probability_components,
+    load_form_adjustments_from_client,
     run_probability_scan_once,
 )
 from soccer_bot.strategies.probability.recorder import FairValueRecorder
@@ -411,3 +413,64 @@ async def test_probability_scan_skips_missing_book(tmp_path: Path) -> None:
     rows = await cursor.fetchall()
     await conn.close()
     assert len(rows) == 3
+
+
+@pytest.mark.asyncio
+async def test_build_probability_components_applies_form_adjustments(tmp_path: Path) -> None:
+    fixture_map_path = tmp_path / "fixture_map.yaml"
+    fixture_map_path.write_text(_extended_fixture_map_yaml(), encoding="utf-8")
+    conn = await init_db(tmp_path / "prob.db")
+
+    baseline = build_probability_components(
+        conn,
+        ProbabilityRuntimeConfig(
+            statsbomb_path=STATSBOMB_FIXTURE,
+            fixture_map_path=fixture_map_path,
+        ),
+        now_provider=lambda: FIXED_NOW,
+    )
+    adjusted = build_probability_components(
+        conn,
+        ProbabilityRuntimeConfig(
+            statsbomb_path=STATSBOMB_FIXTURE,
+            fixture_map_path=fixture_map_path,
+        ),
+        now_provider=lambda: FIXED_NOW,
+        form_adjustments={"England": 40.0, "USA": -20.0},
+    )
+    await conn.close()
+
+    assert baseline.model is not None
+    assert adjusted.model is not None
+    baseline_pred = baseline.model.predict(1234567)
+    adjusted_pred = adjusted.model.predict(1234567)
+    assert adjusted_pred["probs"]["home"] > baseline_pred["probs"]["home"]
+    assert adjusted_pred["probs"]["away"] < baseline_pred["probs"]["away"]
+
+
+@pytest.mark.asyncio
+async def test_load_form_adjustments_from_client_parses_standings() -> None:
+    standings_payload = {
+        "response": [
+            {
+                "standings": [
+                    [
+                        {"team": {"name": "England"}, "points": 6, "all": {"played": 2}},
+                        {"team": {"name": "USA"}, "points": 1, "all": {"played": 2}},
+                    ]
+                ]
+            }
+        ]
+    }
+    client = ApiFootballClient(api_key="test", league_id=1, season=2026)
+    with patch.object(client, "fetch_standings", new=AsyncMock(return_value=standings_payload)):
+        adjustments = await load_form_adjustments_from_client(client)
+
+    assert adjustments["England"] > adjustments["USA"]
+
+
+@pytest.mark.asyncio
+async def test_load_form_adjustments_returns_empty_without_api_key() -> None:
+    client = ApiFootballClient(api_key="", league_id=1, season=2026)
+    adjustments = await load_form_adjustments_from_client(client)
+    assert adjustments == {}
